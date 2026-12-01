@@ -655,6 +655,11 @@ def _blocked(message: str, *, pattern_key: str, description: str) -> dict:
     return {"approved": False, "message": message, "pattern_key": pattern_key, "description": description}
 
 
+_FORK_DENIED = (
+    "BLOCKED: this needs the user's approval ({description}), but a background task cannot ask "
+    "the user. Do NOT retry; find an approach that needs no approval."
+)
+
 _SCAN_INCOMPLETE_BLOCK_MESSAGE = (
     "BLOCKED: this command is too long or complex for the approval guard to read to the end, so "
     "only a human may approve it, and {why}. Split it into smaller commands the guard can read, "
@@ -775,12 +780,14 @@ def _unattended_contexts() -> list[_Unattended]:
         contexts.append(_CRON_CTX)
     elif _is_unattended_platform_approval_context():
         contexts.append(_Unattended(
-            "unattended", "unattended_mode",
-            "this session runs on an unattended platform "
-            f"({_get_session_platform()}) with no user present to approve it",
+            "unattended", "unattended_mode", _unattended_platform_clause(),
             "on unattended platforms", "sessions on this surface are intentionally trusted",
         ))
     return contexts
+
+
+def _unattended_platform_clause() -> str:
+    return f"this session runs on an unattended platform ({_get_session_platform()}) with no user present to approve it"
 
 
 def _command_findings(command: str) -> list[tuple[str, str]]:
@@ -1010,10 +1017,24 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
     }, True
 
 
-def _human_decision(spec: _GateSpec, *, command: str, description: str,
-                    pattern_key: str, pattern_keys: list[str],
-                    session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **ask) -> dict:
+    """The shared decision point every gate reaches once a human would be asked: a detached fork
+    (background review, side question, plugin fork) keeps the calling session's CLI/gateway
+    context, but nobody watches it, so its request is denied here, before any transport, notifier,
+    guardian LLM or panel could reach the user's chat on its behalf. Everyone else: :func:`_ask_human`."""
+    from agent.turn_facade import detached_fork_origin
+
+    if fork := detached_fork_origin():
+        logger.warning("approval: %s denied in detached fork %s (pattern: %s)", spec.noun, fork, pattern_key)
+        return _denied(_FORK_DENIED.format(description=description), pattern_key=pattern_key,
+                       description=description, outcome="blocked", noun=spec.noun)
+    return _ask_human(spec, description=description, pattern_key=pattern_key, **ask)
+
+
+def _ask_human(spec: _GateSpec, *, command: str, description: str,
+               pattern_key: str, pattern_keys: list[str],
+               session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
+               is_ask: bool, smart: bool = False, pending_body=None) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
@@ -1384,12 +1405,23 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
     if not rule_key:
         rule_key = f"{tool_name}:{hashlib.sha256(description.encode('utf-8')).hexdigest()[:12]}"
     subject = f"Tool '{tool_name}' requires approval ({description})"
+    # A plugin escalates when a person has to decide, so the unattended block offers neither another
+    # route nor the approvals.<ctx>_mode: approve switch the agent could flip itself; it points at the
+    # user (#132507). ``rule_key`` is read after the derivation above: the identity ``pattern_key`` carries.
+    def plugin_deny(clause: str) -> str:
+        return (f"BLOCKED: {subject} but {clause}. Plugin rule '{rule_key}' reserves this action for a "
+                "human decision, so the block stands. Do not retry it by another route; ask the user "
+                "how to proceed when they are available.")
+
     return _run_approval_gate(
         # Namespaced so plugin-rule approvals share the allowlist machinery without ever colliding with a real
         # command pattern key; the display target is a synthetic label for the display/allowlist layer.
         pattern_key=f"plugin_rule:{rule_key}", description=description,
         display_target=f"<{tool_name}> (plugin approval rule)", approval_callback=approval_callback,
-        subject=subject, advice="Find an alternative approach.",
+        subject=subject,
+        single_query_deny_message=plugin_deny(_SINGLE_QUERY_CTX.clause),
+        cron_deny_message=plugin_deny(_CRON_CTX.clause),
+        unattended_deny_message=plugin_deny(_unattended_platform_clause()),
         autoapprove_log_prefix=f"plugin-escalated tool call '{tool_name}' in non-interactive non-gateway context",
         fail_closed_when_no_human=True,
         no_human_block_message=(f"BLOCKED: {subject} but no interactive user or gateway is present "
@@ -1504,6 +1536,10 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     # No user is present to approve arbitrary code in -q / cron / unattended
     # sessions: the first active context resolves instantly from its mode.
     for ctx in _unattended_contexts():
+        if ctx.name == "unattended" and is_ask:
+            # _presence kept the ask bridge, so a client on this session (/v1/runs) can answer the
+            # card: ask it, as the terminal guards do, instead of deciding from unattended_mode.
+            break
         if ctx.mode() == "deny":
             return _denied(
                 "BLOCKED: execute_code runs arbitrary local Python (including "
