@@ -34,10 +34,9 @@ def test_context_forwarding_preserves_progress_notifications(monkeypatch, tmp_pa
     }}}), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    from agent.tool_progress_relay import bound_tool_progress
-    from tools import mcp_tool_discovery as discovery
-    from tools import mcp_tool_loop
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from tools.context import bound_tool_progress
+    from tools.mcp import discovery, loop as mcp_tool_loop
+    from tools.mcp.lifecycle import shutdown_mcp_servers
     from tools.registry import registry
 
     name = "mcp__context_progress__inspect_context"

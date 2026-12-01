@@ -22,7 +22,6 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 import json
 import logging
 import os
-import sys
 import time
 import threading
 import atexit
@@ -42,7 +41,7 @@ def _redact_terminal_error_text(value: Any) -> str:
 from tools.registry import tool_error
 from tools.terminal_tool_lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
-    _evict_environment_for_task, cleanup_all_environments, ensure_task_env,
+    _evict_environment_for_task, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
 )
 from tools.terminal_tool_config import (
     _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
@@ -176,11 +175,16 @@ from tools.environments.base import EnvironmentConnectionError
 
 
 # Tool description for LLM
-TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The working directory, files and exported variables persist between calls: activate a virtualenv or export once, not before every command.
+TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.
 
-Use read_file, search_files, patch and write_file instead of cat/head/tail, grep/find/ls, sed/awk and echo/heredoc. Output is auto-truncated with the full text saved to a file; never pipe through head/tail to shorten it.
+Foreground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
 
-Foreground (default) returns as soon as the command finishes. To wait a fixed time, run the wait in the foreground; never background a sleep or polling loop. Health-check a background server in a separate call and manage jobs with process_manage. When a command changes directory, trust the result's "cwd" instead of prefixing later commands with cd."""
+# Appended by model_tools._rewrite_terminal only when the session has the tools they name: a
+# terminal-only session must not be told to avoid its only file route. Kept last in the description
+# on purpose (live A/B: the same redirect near the top barely moved Opus off cat/grep).
+TERMINAL_FILE_TOOLS_HINT = " Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked"
+TERMINAL_FILE_TOOL_NAMES = frozenset({"read_file", "search_files", "patch", "write_file"})
+TERMINAL_EXECUTE_CODE_HINT = "; for several files or counts, call them in parallel or loop in execute_code"
 
 # Environment lifecycle state.
 _active_environments: dict[str, Any] = {}
@@ -1005,10 +1009,7 @@ def _atexit_cleanup():
             if wait_fn is not None:
                 with _quiet("wait_for_cleanup raised on exit"):  # never block shutdown on a bad backend
                     wait_fn(timeout=15.0)
-    # Workers of envs the idle reaper already detached are not in the registry (#86317).
-    if "tools.environments.docker" in sys.modules:
-        with _quiet("teardown drain raised on exit"):
-            sys.modules["tools.environments.docker"].DockerEnvironment.wait_for_all_teardowns(timeout=15.0)
+    drain_teardown_workers()
 
 atexit.register(_atexit_cleanup)
 
@@ -1433,7 +1434,7 @@ def _run_foreground(
     # a genuine interrupt during the backoff sleep must survive and abort
     # the next attempt (rc 130).
     if clear_interrupt:
-        from tools.interrupt import clear_current_thread_interrupt
+        from tools.context import clear_current_thread_interrupt
         clear_current_thread_interrupt()
 
     for retry_count in range(max_retries + 1):
@@ -1643,7 +1644,7 @@ def terminal_tool(
             # unconditionally (``force`` cannot bypass them), so the command is
             # refused with a retryable error instead of running unguarded.
             from agent.deadline import run_bounded_sync
-            from tools.interrupt import acting_for_tid
+            from tools.context import acting_for_tid
 
             # The guard chain runs on the deadline worker; keep it answerable to /stop
             # aimed at this tool thread (a remote-backend script read polls is_interrupted()).

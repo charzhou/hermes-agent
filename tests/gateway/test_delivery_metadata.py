@@ -17,15 +17,16 @@ from gateway.turn_context import TurnContext
 @pytest.mark.asyncio
 @pytest.mark.parametrize("final_lane", ["transformed", "queued"])
 async def test_turn_stream_and_final_edit_keep_event_targets_and_core_route(final_lane):
-    source = SessionSource(platform=Platform.FEISHU, chat_id="chat", thread_id="topic", chat_type="group")
+    source = SessionSource(platform=Platform.SLACK, chat_id="chat", thread_id="topic", chat_type="group")
     event = MessageEvent(text="hello", source=source, message_id="anchor", metadata={
         "delivery_metadata": {
             "feishu_mention_targets": {"Alex": "ou_alex"},
-            "thread_id": "foreign-topic", "reply_to_message_id": "foreign-anchor",
+            "thread_id": "foreign-topic", "message_id": "foreign-anchor",
+            "reply_to_message_id": "foreign-anchor",
         },
     })
     adapter = SimpleNamespace(
-        name="feishu", MAX_MESSAGE_LENGTH=8000, SUPPORTS_NATIVE_STREAMING=False,
+        name="slack", MAX_MESSAGE_LENGTH=8000, SUPPORTS_NATIVE_STREAMING=False,
         extract_media=BasePlatformAdapter.extract_media,
         send=AsyncMock(return_value=SendResult(success=True, message_id="sent")),
         edit_message=AsyncMock(return_value=SendResult(success=True, message_id="sent")),
@@ -43,7 +44,7 @@ async def test_turn_stream_and_final_edit_keep_event_targets_and_core_route(fina
     turn_runner = TurnRunner(runner, ctx)
     runner._run_agent_bind_turn_wiring(ctx, turn_runner, source, event.message_id, False)
     metadata = {
-        "thread_id": "topic", "reply_to_message_id": "anchor",
+        "thread_id": "topic", "message_id": "anchor",
         "feishu_mention_targets": {"Alex": "ou_alex"},
     }
     assert _thread_metadata_for_event(event)["feishu_mention_targets"] == metadata["feishu_mention_targets"]
@@ -51,7 +52,7 @@ async def test_turn_stream_and_final_edit_keep_event_targets_and_core_route(fina
     assert ctx._progress_metadata["feishu_mention_targets"] == metadata["feishu_mention_targets"]
     assert ctx._status_thread_metadata == metadata
 
-    consumer, *_ = turn_runner._setup_stream_consumer("feishu")
+    consumer, *_ = turn_runner._setup_stream_consumer("slack")
     assert consumer is not None
     await consumer._send_or_edit("@Alex draft")
     sent_metadata = adapter.send.await_args.kwargs["metadata"]

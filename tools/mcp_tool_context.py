@@ -3,7 +3,7 @@
 from typing import Any
 
 from gateway.session_context import get_session_env
-from tools.mcp_tool_common import _parse_boolish
+from tools.mcp.common import _parse_boolish
 
 _HERMES_CONTEXT_FIELDS = (
     "run_id", "task_id", "session_id", "session_key", "tool_call_id",

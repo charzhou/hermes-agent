@@ -145,7 +145,7 @@ async def test_streaming_delivery_merges_event_metadata_into_precomputed_thread_
 ):
     """Queued media keeps its route and safe event metadata."""
     source = SessionSource(
-        platform=Platform.FEISHU,
+        platform=Platform.TELEGRAM,
         chat_id="oc_1",
         chat_type="group",
         thread_id="source-topic",

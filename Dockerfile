@@ -262,12 +262,13 @@ FROM runtime_base AS python_deps
 # Health export is enabled. Collector and observability-backend dependencies
 # remain external and are not part of the Hermes production image.
 #
-# The Matrix gateway's deps ([matrix] extra) are baked in because
-# python-olm (transitive via mautrix[encryption]) builds from source on
-# Python/image combinations without usable wheels.  The Docker image is
-# Linux-only, so keeping the native libolm/build-toolchain packages here
-# avoids the cross-platform failures that kept [matrix] out of [all]
-# while still making Matrix work in the published container. Fixes #30399.
+# The Matrix gateway's deps are baked in: the [matrix] extra for the plain
+# adapter, plus [matrix-e2ee] because python-olm (transitive via
+# mautrix[encryption]) builds from source on Python/image combinations without
+# usable wheels.  The Docker image is Linux-only, so keeping the native
+# libolm/build-toolchain packages here avoids the cross-platform failures that
+# kept [matrix] out of [all] while still making encrypted Matrix rooms work in
+# the published container. Fixes #30399.
 #
 # Google Chat's [google-chat] extra (google-cloud-pubsub + Chat API clients)
 # is baked so hosted/immutable images can enable the adapter without writing
@@ -293,6 +294,11 @@ FROM runtime_base AS python_deps
 # recorded selection's stamp hashes the packaging files, and must match the full tree copied below.
 COPY pyproject.toml setup.py uv.lock ./
 RUN touch ./README.md
+# --cache puts uv's cache at /opt/hermes/uv-cache, the seed path that
+# pm.packages.uv_cache_dir() merges into $HERMES_HOME/cache/uv on first use.
+# Do not leave the cache at its default: HERMES_HOME is not set yet in this
+# stage, so the default is /root/.hermes/cache/uv, which nothing reads. A plugin
+# install then runs with an empty cache and builds python-olm from source.
 ARG HERMES_FORK_ALL_EXTRAS
 RUN set -eu; \
     if [ "${HERMES_FORK_ALL_EXTRAS:-}" = "1" ]; then \
@@ -306,7 +312,8 @@ RUN set -eu; \
             --cache /opt/hermes/uv-cache \
             --out /opt/hermes/.venv --no-install-project --sealed --record-selection \
             --extra all --extra messaging --extra otlp --extra anthropic --extra bedrock \
-            --extra azure-identity --extra matrix --extra google-chat --extra fal --extra documents; \
+            --extra azure-identity --extra matrix --extra matrix-e2ee --extra google-chat \
+            --extra fal --extra documents; \
     fi
 # Keep the immutable payload's feature contract beside its manifest.  A fork
 # image may replace a persistent data volume that still contains a partial PM
