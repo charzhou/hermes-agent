@@ -1,6 +1,6 @@
 """Regression coverage for provider-aware context sizing in the tool-search gate.
 
-``model_tools._resolve_active_context_length()`` feeds ``should_activate``'s
+``tools.deferral._resolve_active_context_length()`` feeds ``should_activate``'s
 window-fraction check. Providers like Codex OAuth enforce a lower context
 window than the direct API for the same slug (e.g. gpt-5.5 is 1.05M on the
 API but 272K on the Codex route), and ``get_model_context_length()`` only
@@ -29,7 +29,7 @@ class TestResolveActiveContextLengthProviderAware:
 
     @pytest.mark.parametrize("context_length, uses_bridge", [(32_000, True), (64_000, False)])
     def test_32k_policy_reaches_model_visible_tools(self, tmp_path, monkeypatch, context_length, uses_bridge):
-        import model_tools
+        from tools import schemas
         import hermes_yaml as yaml
         from tools.registry import registry
 
@@ -48,7 +48,7 @@ class TestResolveActiveContextLengthProviderAware:
             handler=lambda args, **kwargs: "{}",
         )
         try:
-            definitions = model_tools.get_tool_definitions(
+            definitions = schemas.get_tool_definitions(
                 enabled_toolsets=["mcp-small-context-probe"], quiet_mode=True,
             )
             names = {tool["function"]["name"] for tool in definitions}
@@ -56,11 +56,11 @@ class TestResolveActiveContextLengthProviderAware:
             assert {"tool_search", "tool_describe", "tool_call"}.issubset(names) is uses_bridge
         finally:
             registry.deregister(name)
-            model_tools._clear_tool_defs_cache()
+            schemas._clear_tool_defs_cache()
 
     def test_passes_provider_base_url_and_key_from_runtime(self):
         """Resolved runtime credentials must reach get_model_context_length."""
-        import model_tools
+        from tools import deferral
 
         captured = {}
 
@@ -76,7 +76,7 @@ class TestResolveActiveContextLengthProviderAware:
                    return_value={"base_url": "https://chatgpt.com/backend-api/codex",
                                  "api_key": "tok-live"}) as mock_rt, \
              patch("agent.model_metadata.get_model_context_length", side_effect=fake_get_ctx):
-            ctx = model_tools._resolve_active_context_length()
+            ctx = deferral._resolve_active_context_length()
 
         assert ctx == 272_000
         assert captured["provider"] == "openai-codex"
@@ -90,7 +90,7 @@ class TestResolveActiveContextLengthProviderAware:
         """Runtime resolution raising must not zero the gate — the resolver is
         still called with the configured provider/base_url and an empty key so
         static provider-aware fallbacks apply."""
-        import model_tools
+        from tools import deferral
 
         captured = {}
 
@@ -103,7 +103,7 @@ class TestResolveActiveContextLengthProviderAware:
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    side_effect=RuntimeError("no credentials")), \
              patch("agent.model_metadata.get_model_context_length", side_effect=fake_get_ctx):
-            ctx = model_tools._resolve_active_context_length()
+            ctx = deferral._resolve_active_context_length()
 
         assert ctx == 272_000
         assert captured["provider"] == "openai-codex"
@@ -113,7 +113,7 @@ class TestResolveActiveContextLengthProviderAware:
     def test_no_provider_configured_skips_runtime_resolution(self):
         """Without a provider in config, behavior matches the legacy path: no
         runtime resolution attempt, resolver called with empty routing."""
-        import model_tools
+        from tools import deferral
 
         captured = {}
 
@@ -125,7 +125,7 @@ class TestResolveActiveContextLengthProviderAware:
                    return_value={"model": {"model": "some-model"}}), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider") as mock_rt, \
              patch("agent.model_metadata.get_model_context_length", side_effect=fake_get_ctx):
-            ctx = model_tools._resolve_active_context_length()
+            ctx = deferral._resolve_active_context_length()
 
         assert ctx == 200_000
         assert captured["provider"] == ""
@@ -133,7 +133,7 @@ class TestResolveActiveContextLengthProviderAware:
 
     def test_config_context_length_still_short_circuits(self):
         """Explicit model.context_length must keep winning (issue #46620)."""
-        import model_tools
+        from tools import deferral
 
         captured = {}
 
@@ -147,7 +147,7 @@ class TestResolveActiveContextLengthProviderAware:
                    return_value={"base_url": "https://chatgpt.com/backend-api/codex",
                                  "api_key": "tok"}), \
              patch("agent.model_metadata.get_model_context_length", side_effect=fake_get_ctx):
-            ctx = model_tools._resolve_active_context_length()
+            ctx = deferral._resolve_active_context_length()
 
         assert ctx == 150_000
         assert captured["config_ctx"] == 150_000
