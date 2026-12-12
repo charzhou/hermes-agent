@@ -533,6 +533,7 @@ export const arSettings = {
       'stt.provider': 'مزود تحويل الكلام إلى نص',
       'stt.local.model': 'نموذج التفريغ المحلي',
       'stt.local.language': 'لغة التفريغ',
+      'stt.language': 'لغة الكلام',
       'stt.openai.model': 'نموذج OpenAI STT',
       'stt.groq.model': 'نموذج Groq STT',
       'stt.mistral.model': 'نموذج Mistral STT',
@@ -614,6 +615,7 @@ export const arSettings = {
       'tts.neutts.device': 'جهاز الاستدلال المحلي لـ NeuTTS.',
       'stt.enabled': 'يفعل التفريغ الصوتي المحلي أو عبر مزود.',
       'stt.elevenlabs.languageCode': 'رمز لغة ISO-639-3 اختياري. اتركه فارغاً للاكتشاف التلقائي.',
+      'stt.language': 'اللغة التي تتحدث بها، تُرسل إلى كل مزود تفريغ كتلميح (en، es، …). اتركها فارغة ليكتشفها المزود تلقائيًا.',
       'updates.nonInteractiveLocalChanges':
         'عندما يحدّث Hermes نفسه من التطبيق دون موجه طرفية، احتفظ بتعديلات المصدر المحلية أو تجاهلها.'
     },
@@ -633,6 +635,7 @@ export const arSettings = {
         'علبة النظام غير متاحة. ستُصغّر النوافذ وتُغلق كالمعتاد. أوقف هذا الخيار ثم فعّله لإعادة المحاولة.',
       none: 'لا شيء',
       noneParen: '(لا شيء)',
+      builtinEngine: 'مدمج',
       notSet: 'غير مضبوط',
       commaSeparated: 'قيم مفصولة بفواصل',
       searchPlaceholder: 'بحث…',
@@ -839,7 +842,7 @@ export const arSettings = {
         section: 'حاسوبك',
         title: 'التنفيذ على هذا الحاسوب',
         description:
-          'اسمح للوكلاء على أجهزتك الأخرى وفي Hermes Cloud بتشغيل الأوامر وقراءة الملفات وتعديلها واستخدام التطبيقات على هذا الحاسوب. تظل موافقات الأوامر في Hermes سارية.',
+          'اسمح لهذا الوكيل الذي يعمل على جهاز آخر بتشغيل الأوامر وقراءة الملفات وتعديلها واستخدام التطبيقات على هذا الحاسوب. لكل وكيل إعداده الخاص. تظل موافقات الأوامر في Hermes سارية.',
         modes: { off: 'إيقاف', ask: 'السؤال في كل مرة', always: 'السماح دائمًا' },
         status: (os, shell) => `${os} · ${shell}`,
         noGitBash:
@@ -1119,6 +1122,9 @@ export const arSettings = {
       noProviders: 'لا يوجد مزوّدون متاحون لمجموعة الأدوات هذه الآن.',
       ready: 'جاهز',
       nousIncluded: 'مُضمّن مع اشتراك Nous — سجّل الدخول إلى Nous Portal للتفعيل.',
+      oauthAuthDoneTitle: provider => `تم ربط ${provider}`,
+      oauthAuthDoneMessage: 'اكتمل تسجيل الدخول. هذه الخلفية جاهزة للاستخدام.',
+      oauthAuthFailed: provider => `لم يكتمل تسجيل الدخول إلى ${provider}`,
       noApiKeyRequired: 'لا يلزم مفتاح API.',
       postSetupHint: step =>
         `تحتاج هذه الخلفية إلى تثبيت لمرة واحدة (${step}). يعمل على هذا الجهاز — قد يستغرق بضع دقائق.`,
