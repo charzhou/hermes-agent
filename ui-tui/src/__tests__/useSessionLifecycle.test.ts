@@ -83,9 +83,7 @@ describe('TUI session source', () => {
 
     try {
       await exposed.current!.newLiveSession()
-      exposed.current!.resumeById('stored-old')
-      await Promise.resolve()
-      await Promise.resolve()
+      await exposed.current!.resumeById('stored-old')
 
       expect(rpc).toHaveBeenCalledWith('session.create', { cols: 91, source: 'tui' })
       expect(request).toHaveBeenCalledWith('session.resume', {

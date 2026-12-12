@@ -274,12 +274,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # extraction left a streamed reply that showed the tag as text and never sent the image
             # (#141806).
             url_images, _ = adapter.extract_images(cleaned)
-            _core_thread_meta = (
-                dict(thread_metadata)
-                if thread_metadata is not None
-                else self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
-            )
-            _thread_meta = delivery_metadata_for_event(event, _core_thread_meta)
+            if thread_metadata is None:
+                thread_metadata = self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
+            _thread_meta = delivery_metadata_for_event(event, thread_metadata)
             chat_id = event.source.chat_id
             # Images go out as one batch (e.g. Signal's multi-attachment RPC) unless [[as_document]].
             def _is_photo(media_path: str, is_voice: bool) -> bool:
