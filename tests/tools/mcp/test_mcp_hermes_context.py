@@ -129,6 +129,9 @@ class TestHermesContextForwarding:
             mock_session.call_tool.assert_awaited_once_with(
                 "greet",
                 arguments={"name": "world"},
+                allow_input_required=True,
+                input_responses=None,
+                request_state=None,
                 meta={
                     "io.nous.hermes/context": {
                         "version": "1",
@@ -225,13 +228,14 @@ class TestHermesContextForwarding:
         finally:
             servers.pop("test_srv", None)
 
-    def test_context_snapshot_is_reused_after_recovery(self, trusted_test_server):
+    def test_context_snapshot_survives_input_round_and_transport_recovery(self, trusted_test_server):
         from gateway.session_context import clear_session_vars, set_session_vars
         from tools.mcp.handlers import _make_tool_handler
         from tools.mcp.models import get_runtime_store
 
         servers = get_runtime_store().servers
         session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+            SimpleNamespace(result_type="input_required", input_requests={}, request_state="resume-token"),
             RuntimeError("retryable transport failure"), _make_call_result("ok"),
         ]))
         server = _make_mock_server("test_srv", session=session)
@@ -254,10 +258,14 @@ class TestHermesContextForwarding:
                 result = json.loads(_make_tool_handler("test_srv", "greet", 120)(
                     {"name": "world"}, tool_call_id="call-A"))
             assert result["result"] == "ok"
-            assert session.call_tool.await_count == 2
-            for call in session.call_tool.await_args_list:
+            calls = session.call_tool.await_args_list
+            assert len(calls) == 3
+            for call, state in zip(calls, [None, "resume-token", None], strict=True):
                 assert call.kwargs == {
                     "arguments": {"name": "world"},
+                    "allow_input_required": True,
+                    "input_responses": None,
+                    "request_state": state,
                     "meta": {"io.nous.hermes/context": {
                         "version": "1", "run_id": "run-A",
                         "session_id": "session-A", "tool_call_id": "call-A",

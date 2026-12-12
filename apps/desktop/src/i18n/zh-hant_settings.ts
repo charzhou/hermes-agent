@@ -556,6 +556,7 @@ export const zhHantSettings = {
         }
       },
       stt: {
+        language: '口述語言',
         enabled: '語音轉文字',
         provider: '語音轉文字提供方',
         echoTranscripts: '回傳轉寫文字',
@@ -734,6 +735,7 @@ export const zhHantSettings = {
         }
       },
       stt: {
+        language: '你說話所用的語言，會作為提示傳送給每個轉錄供應商（en、es……）。留空則由供應商自動偵測。',
         enabled: '啟用本機或提供方支援的語音轉寫。',
         echoTranscripts: '將語音訊息的原始 🎙️ 轉寫文字傳回聊天。',
         elevenlabs: {
@@ -848,6 +850,7 @@ export const zhHantSettings = {
       minimizeToTrayUnavailable: '系統匣無法使用。視窗將正常最小化和關閉。關閉此選項後重新開啟即可重試。',
       none: '無',
       noneParen: '(無)',
+      builtinEngine: '內建',
       builtinOnly: '僅內建',
       notSet: '未設定',
       commaSeparated: '逗號分隔的值',
@@ -1101,7 +1104,7 @@ export const zhHantSettings = {
         section: '你的電腦',
         title: '在此電腦上執行',
         description:
-          '允許你其他機器上和 Hermes Cloud 中的代理在這台電腦上執行命令、讀取和編輯檔案以及使用應用程式。Hermes 的命令核准仍然適用。',
+          '允許這個在另一台機器上執行的代理在這台電腦上執行命令、讀取和編輯檔案以及使用應用程式。每個代理都有各自的設定。Hermes 的命令核准仍然適用。',
         modes: { off: '關閉', ask: '每次詢問', always: '一律允許' },
         status: (os, shell) => `${os} · ${shell}`,
         noGitBash:
@@ -1708,6 +1711,9 @@ export const zhHantSettings = {
       nousAuthDoneTitle: '已連接 Nous Portal',
       nousAuthDoneMessage: '訂閱後端現已啟用。',
       nousAuthFailed: 'Nous Portal 登入未完成',
+      oauthAuthDoneTitle: provider => `已連接 ${provider}`,
+      oauthAuthDoneMessage: '登入已完成，此後端現已可用。',
+      oauthAuthFailed: provider => `${provider} 登入未完成`,
       noApiKeyRequired: '不需要 API 金鑰。',
       postSetupHint: step => `此後端需要一次性安裝 (${step})。將在此機器上執行，可能需要幾分鐘。`,
       postSetupInstalledHint: '已安裝。僅在出現問題時才需要重新執行安裝。',

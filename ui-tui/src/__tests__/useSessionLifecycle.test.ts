@@ -14,9 +14,9 @@ import {
   hydrateLiveSessionInflight,
   liveSessionInflightMessages,
   signalFreshSessionBoundary,
+  useSessionLifecycle,
   writeActiveSessionFile
 } from '../app/useSessionLifecycle.js'
-import { useSessionLifecycle } from '../app/useSessionLifecycle.js'
 
 const mountSessionLifecycle = (rpc: ReturnType<typeof vi.fn>, request: ReturnType<typeof vi.fn>) => {
   const exposed: { current: null | ReturnType<typeof useSessionLifecycle> } = { current: null }
@@ -51,9 +51,9 @@ const mountSessionLifecycle = (rpc: ReturnType<typeof vi.fn>, request: ReturnTyp
 
   const instance = renderSync(React.createElement(Harness), {
     patchConsole: false,
-    stderr: stderr as NodeJS.WriteStream,
-    stdin: stdin as NodeJS.ReadStream,
-    stdout: stdout as NodeJS.WriteStream
+    stderr: stderr as unknown as NodeJS.WriteStream,
+    stdin: stdin as unknown as NodeJS.ReadStream,
+    stdout: stdout as unknown as NodeJS.WriteStream
   })
 
   return { exposed, instance }
