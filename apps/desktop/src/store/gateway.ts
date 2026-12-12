@@ -22,6 +22,7 @@ import { isPermanentLocalGatewayEnsureError } from '@/lib/local-gateway-ensure-f
 import { RECONNECT_ATTEMPT_TIMEOUT_MS, SOURCE_SWITCH_DIAL_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 import { cloudDialFailure } from '@/store/cloud-dial-failure'
 import { assertCloudMachineAwake, cloudMachineAsleep } from '@/store/cloud-machine-sleep'
+import { reportConnectionSocket, retireConnectionSocket } from '@/store/connection-sockets'
 import { recordSecondaryWire } from '@/store/connection-wire'
 import { $gatewayActivationEpoch } from '@/store/gateway-activation-epoch'
 import {
@@ -427,23 +428,6 @@ function activeRouteProfile(): string {
  *  with that atom there named the new gateway with the OLD route's profile. */
 export function activeGatewayRoute(): { connectionId: null | string; profile: string } {
   return { connectionId: activeGatewayConnectionId(), profile: activeRouteProfile() }
-}
-
-/**
- * Registry connections currently served by a live (open-socket) secondary.
- * Used by the reconnect path when the restarted primary's own registry
- * identity is unknown: Bot runtimes owned by these connections are provably
- * NOT the restarted backend and keep their bindings; everything else re-resumes.
- */
-export function liveSecondaryConnectionIds(): Set<string> {
-  return new Set(
-    [...g.secondaries.values()].filter(e => e.connectionId && isOpen(e.gateway)).map(e => e.connectionId!)
-  )
-}
-
-/** Open secondary gateway scopes (`entry.scope`) spared when the primary socket reconciles. */
-export function liveSecondaryGatewayScopes(): Set<string> {
-  return new Set([...g.secondaries.values()].filter(e => isOpen(e.gateway)).map(e => e.scope))
 }
 
 // Mirror a backend's connection state into the composer state only for the backend the user is
@@ -884,6 +868,7 @@ function createSecondary(profile: string, connectionId: null | string = null): S
   entry.offState = gateway.onState(state => {
     reportGatewayState(scope, state)
     setConnectionAnswering(connectionId, state === 'open')
+    reportConnectionSocket(gateway, connectionId, state)
 
     if (state === 'open') {
       entry.stalledDials = 0
@@ -1947,6 +1932,8 @@ export function reconnectSecondaryGateways({ forceOpenSockets = false }: { force
 // Tear a secondary down: stop its reconnect loop, detach listeners, close the
 // socket. Caller handles removal from the map.
 function disposeSecondary(entry: Secondary): void {
+  retireConnectionSocket(entry.gateway) // even a parked entry leaves the map after this call
+
   if (!entry.wantOpen) {
     return
   }
