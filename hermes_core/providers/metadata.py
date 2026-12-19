@@ -7,13 +7,15 @@ per-instance :class:`ModelMetadataRegistry`.
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
+
+from hermes_core._accel import NATIVE as _NATIVE
+from hermes_core.runtime.fast_json import fast_dumps_bytes
 
 DEFAULT_FALLBACK_CONTEXT, MINIMUM_CONTEXT_LENGTH = 256_000, 8_192
 CHARS_PER_TOKEN, DEFAULT_IMAGE_TOKEN_COST, DEFAULT_MAX_OUTPUT_FALLBACK = 4, 1_600, 16_384
@@ -219,6 +221,8 @@ def estimate_tokens_rough(text: str) -> int:
     s = str(text)
     if s.isascii():
         return (len(s) + 3) // CHARS_PER_TOKEN
+    if _NATIVE is not None:
+        return int(_NATIVE.estimate_tokens_rough_fast(s))
     stripped = _CJK_DENSE_RE.sub("", s)
     return (len(s) - len(stripped)) + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
 
@@ -226,6 +230,26 @@ def estimate_tokens_rough(text: str) -> int:
 def _estimate_message_tokens(msg: Any, image_token_cost: int) -> int:
     if not isinstance(msg, dict):
         return estimate_tokens_rough(str(msg))
+    # Ultra-fast path for common plain text messages ({role, content[, name, tool_call_id]}).
+    content = msg.get("content")
+    if (
+        isinstance(content, str)
+        and len(msg) <= 4
+        and "tool_calls" not in msg
+        and "codex_reasoning_items" not in msg
+        and "reasoning" not in msg
+        and "reasoning_content" not in msg
+    ):
+        total = 6  # role/dict framing overhead
+        for k, v in msg.items():
+            if k in _UNPRICED_SIDECAR_KEYS or (isinstance(k, str) and k.startswith("_")):
+                continue
+            if isinstance(v, str):
+                total += estimate_tokens_rough(v)
+            elif v is not None:
+                total += estimate_tokens_rough(str(v))
+        return total
+
     shadow: dict[str, Any] = {}
     image_count = 0
     drop_dup = isinstance(msg.get("reasoning_content"), str) and bool(msg["reasoning_content"].strip())
@@ -265,7 +289,7 @@ def estimate_tools_tokens_rough(tools: Sequence[dict[str, Any]] | None) -> int:
         total_chars += sum(len(src[f]) for f in ("name", "description") if isinstance(src.get(f), str))
         params = src.get("parameters") or src.get("input_schema") or {}
         try:
-            total_chars += len(json.dumps(params, ensure_ascii=False, separators=(",", ":")))
+            total_chars += len(fast_dumps_bytes(params))
         except (TypeError, ValueError):
             total_chars += len(str(params))
     return (total_chars + 3) // CHARS_PER_TOKEN

@@ -10,6 +10,9 @@ build/
 dist/
 *.egg-info/
 .eggs/
+rust/target/
+hermes_core/*.so
+hermes_core/*.pyd
 
 # Test, lint, and type-check caches
 .pytest_cache/

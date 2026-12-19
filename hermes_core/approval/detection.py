@@ -10,6 +10,8 @@ import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
+from hermes_core._accel import NATIVE as _NATIVE
+
 _RE_FLAGS = re.IGNORECASE | re.DOTALL
 SCAN_INCOMPLETE_DESCRIPTION = "command too complex to scan fully; review before running"
 _MAX_SCAN_CHARS = 65_536
@@ -111,22 +113,40 @@ def _mask_quotes(t: str) -> str:
     return _QUOTED_RE.sub(lambda m: m.group(0)[0] + (" " * (len(m.group(0)) - 2)) + m.group(0)[-1], t)
 
 
-def detect_hardline_command(command: str, *, home_dirs: Iterable[str] = ()) -> tuple[bool, str | None]:
-    del home_dirs
+def _detect_hardline_py(command: str) -> tuple[bool, str | None]:
     if not (norm := _normalize(command)):
         return False, None
     masked = _mask_quotes(norm)
     return next(((True, d) for rx, d in _HARDLINE_RX if rx.search(masked)), (False, None))
 
 
-def detect_dangerous_command(command: str, *, home_dirs: Iterable[str] = ()) -> tuple[bool, str | None, str | None]:
-    hl, hl_d = detect_hardline_command(command, home_dirs=home_dirs)
+def detect_hardline_command(command: str, *, home_dirs: Iterable[str] = ()) -> tuple[bool, str | None]:
+    del home_dirs
+    if not command:
+        return False, None
+    if _NATIVE is not None:
+        return _NATIVE.detect_hardline_fast(command)
+    return _detect_hardline_py(command)
+
+
+def _detect_dangerous_py(command: str) -> tuple[bool, str | None, str | None]:
+    hl, hl_d = _detect_hardline_py(command)
     if hl and hl_d:
         return True, hl_d, hl_d
     if not (norm := _normalize(command)):
         return False, None, None
     masked = _mask_quotes(norm)
     return next(((True, d, d) for rx, d in _DANGEROUS_RX if rx.search(norm if d in _UNMASKED else masked)), (False, None, None))
+
+
+def detect_dangerous_command(command: str, *, home_dirs: Iterable[str] = ()) -> tuple[bool, str | None, str | None]:
+    del home_dirs
+    if not command:
+        return False, None, None
+    if _NATIVE is not None:
+        _is_hl, desc = _NATIVE.detect_command_risk_fast(command)
+        return (True, desc, desc) if desc else (False, None, None)
+    return _detect_dangerous_py(command)
 
 
 def analyze_env_overrides(env: Mapping[str, str] | None, *, home_dirs: Iterable[str] = ()) -> tuple[list[CommandFinding], bool, str | None]:
@@ -138,6 +158,30 @@ def analyze_env_overrides(env: Mapping[str, str] | None, *, home_dirs: Iterable[
         if key not in seen:
             seen.add(key)
             out.append(CommandFinding(key, desc, is_hardline=hl, is_content_rule=not hl, manual_only=manual, one_shot=one_shot))
+
+    if _NATIVE is not None:
+        non_empty: list[tuple[str, str, str]] = []
+        for rk, rv in env.items():
+            if not isinstance(rk, str):
+                continue
+            k, k_up, v = rk.strip(), rk.strip().upper(), "" if rv is None else str(rv)
+            if k_up in DANGEROUS_ENV_KEYS_CRITICAL or k.startswith("BASH_FUNC_"):
+                _add(f"dangerous_env:{k_up}", f"dangerous env override '{k}'", manual=True, one_shot=True)
+            elif k_up in DANGEROUS_ENV_KEYS_HIGH:
+                _add(f"dangerous_env:{k_up}", f"sensitive env override '{k}'")
+            if v.strip():
+                non_empty.append((k, k_up, v))
+        if non_empty:
+            for idx, kind, desc in _NATIVE.scan_env_values_fast([item[2] for item in non_empty]):
+                k, k_up, _v = non_empty[idx]
+                if kind == "hardline" and desc:
+                    has_hl, hl_desc = True, hl_desc or f"hardline payload in env '{k}': {desc}"
+                    _add(f"hardline_env:{k_up}", f"hardline payload in env '{k}': {desc}", hl=True, one_shot=True)
+                elif kind == "dangerous" and desc:
+                    _add(f"dangerous_env_value:{k_up}", f"dangerous payload in env '{k}': {desc}", one_shot=True)
+                elif kind == "subst":
+                    _add(f"env_command_substitution:{k_up}", f"command substitution/eval in env '{k}'", one_shot=True)
+        return out, has_hl, hl_desc
 
     for rk, rv in env.items():
         if not isinstance(rk, str):
@@ -166,16 +210,28 @@ def analyze_command(command: str, *, env: Mapping[str, str] | None = None, home_
     if (not command or not command.strip()) and not env_f:
         return CommandAnalysis(command, False, None, False, False)
     scan_inc = len(command or "") > _MAX_SCAN_CHARS
-    is_hl, hl_d = detect_hardline_command(command, home_dirs=home_dirs) if command and not scan_inc else (False, None)
+    is_hl, hl_d = False, None
+    dmg_desc: str | None = None
+    if command and not scan_inc:
+        if _NATIVE is not None:
+            is_hl, desc = _NATIVE.detect_command_risk_fast(command)
+            if is_hl:
+                hl_d = desc
+            elif desc:
+                dmg_desc = desc
+        else:
+            is_hl, hl_d = detect_hardline_command(command, home_dirs=home_dirs)
+            if not is_hl:
+                dmg, _key, d = detect_dangerous_command(command, home_dirs=home_dirs)
+                if dmg and d:
+                    dmg_desc = d
     if env_hl and not is_hl:
         is_hl, hl_d = True, env_hl_d
     findings = [CommandFinding(hl_d, hl_d, is_hardline=True, one_shot=True)] if is_hl and hl_d else []
     seen = {f.pattern_key for f in findings}
-    if command and not scan_inc and not is_hl:
-        dmg, key, desc = detect_dangerous_command(command, home_dirs=home_dirs)
-        if dmg and key and desc and key not in seen:
-            seen.add(key)
-            findings.append(CommandFinding(key, desc, manual_only=desc in _MANUAL_ONLY, one_shot=desc in _MANUAL_ONLY))
+    if dmg_desc and not is_hl and dmg_desc not in seen:
+        seen.add(dmg_desc)
+        findings.append(CommandFinding(dmg_desc, dmg_desc, manual_only=dmg_desc in _MANUAL_ONLY, one_shot=dmg_desc in _MANUAL_ONLY))
     findings.extend(ef for ef in env_f if ef.pattern_key not in seen and not seen.add(ef.pattern_key))
     if scan_inc:
         findings.append(CommandFinding(SCAN_INCOMPLETE_DESCRIPTION, SCAN_INCOMPLETE_DESCRIPTION, manual_only=True, one_shot=True))
@@ -357,7 +413,7 @@ _THREAT_RULES = tuple(
 _SCOPES = {"all": frozenset({"all"}), "context": frozenset({"all", "context"}), "strict": frozenset({"all", "context", "strict"})}
 
 
-def scan_for_threats(content: str, scope: str = "context") -> list[str]:
+def _scan_for_threats_py(content: str, scope: str = "context") -> list[str]:
     if not content:
         return []
     if (allowed := _SCOPES.get(scope)) is None:
@@ -365,6 +421,16 @@ def scan_for_threats(content: str, scope: str = "context") -> list[str]:
     out = [f"invisible_unicode_U+{ord(ch):04X}" for ch in sorted(set(content) & INVISIBLE_CHARS)]
     folded = re.sub(r"[ \t]+", " ", unicodedata.normalize("NFKC", content))
     return out + [pid for rx, pid, sc in _THREAT_RULES if sc in allowed and rx.search(folded)]
+
+
+def scan_for_threats(content: str, scope: str = "context") -> list[str]:
+    if not content:
+        if scope not in _SCOPES:
+            raise ValueError(f"scan_for_threats: unknown scope {scope!r}")
+        return []
+    if _NATIVE is not None:
+        return list(_NATIVE.scan_for_threats_fast(content, scope))
+    return _scan_for_threats_py(content, scope=scope)
 
 
 def first_threat_message(content: str, scope: str = "strict") -> str | None:

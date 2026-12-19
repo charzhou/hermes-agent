@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import copy
 import inspect
-import json
 import logging
 import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
+
+from hermes_core.runtime.fast_json import fast_dumps, fast_loads
 
 if TYPE_CHECKING:
     from hermes_core.config import AgentConfig, DelegationConfig
@@ -55,24 +56,24 @@ def _bound_json_error_result(result: str, max_chars: int = MAX_TOOL_ERROR_CHARS)
     if len(result) <= max_chars or '"error"' not in result:
         return result
     try:
-        payload = json.loads(result)
+        payload = fast_loads(result)
     except ValueError:
         return result
     error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, str) or len(error) <= max_chars:
         return result
     payload["error"] = _bound_error_text(error, max_chars=max_chars)
-    return json.dumps(payload, ensure_ascii=False)
+    return fast_dumps(payload)
 
 
 def tool_error(message: Any, **extra: Any) -> str:
     """Return ``'{"error": "<bounded message>", **extra}'`` as JSON."""
-    return json.dumps({"error": _bound_error_text(str(message)), **extra}, ensure_ascii=False)
+    return fast_dumps({"error": _bound_error_text(str(message)), **extra})
 
 
 def tool_result(data: Optional[dict[str, Any]] = None, **kwargs: Any) -> str:
     """JSON-encode a dict positional argument or keyword arguments."""
-    return json.dumps(data if data is not None else kwargs, ensure_ascii=False)
+    return fast_dumps(data if data is not None else kwargs)
 
 
 def _kwargs_accepted_by(handler: Callable[..., Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
@@ -228,6 +229,9 @@ class ToolEntry:
     search_hint: str = ""
     is_builtin: bool = False
     deferrable: Optional[bool] = None
+    _handler_plan: Any = field(default=None, repr=False, compare=False)
+    _async_handler_plan: Any = field(default=None, repr=False, compare=False)
+    _coercion_plan: Any = field(default=None, repr=False, compare=False)
 
     def clone(self) -> ToolEntry:
         """Create an independent copy of this entry (deep-copying schema dict)."""
@@ -476,6 +480,11 @@ class ToolRegistry:
         entry = self.get(name)
         return copy.deepcopy(entry.schema) if entry is not None else None
 
+    def _get_schema_readonly(self, name: str) -> Optional[dict[str, Any]]:
+        """Internal read-only schema accessor avoiding ``copy.deepcopy`` on hot execution paths."""
+        entry = self.get(name)
+        return entry.schema if entry is not None else None
+
     def get_max_result_size(self, name: str, default: int | float) -> int | float:
         entry = self.get(name)
         if entry is None or entry.max_result_size_chars is None:
@@ -595,7 +604,7 @@ class ToolRegistry:
             return result
         if isinstance(result, dict):
             return _bound_json_error_result(
-                json.dumps(result, ensure_ascii=False, default=str),
+                fast_dumps(result, default=str),
                 max_chars=max_error_chars,
             )
         result_type = type(result).__name__

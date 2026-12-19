@@ -80,6 +80,7 @@ from hermes_core.providers.metadata import (
     parse_available_output_tokens_from_error,
 )
 from hermes_core.runtime.context import InterruptToken, RunContext, bind_run_context
+from hermes_core.runtime.protocols import ContextEngine
 from hermes_core.runtime.redaction import redact_text
 
 if TYPE_CHECKING:
@@ -408,22 +409,26 @@ def _prepare_wire_request(
     provider_cfg: ProviderConfig,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any], bool, str]:
     """Build a clean, non-mutating wire payload with prompt-cache metadata."""
-    wire_msgs = [clone_message_for_send(m) for m in messages if isinstance(m, dict)]
     ctx_len = agent.context_engine.context_length or get_model_context_length(
         provider_cfg.model,
         provider=provider_cfg.api_mode.value,
         config_context_length=provider_cfg.context_length,
     )
-    wire_msgs = agent.context_engine.prepare_messages(
-        wire_msgs,
-        conversation_messages=messages,
-        budget_tokens=ctx_len,
-    )
-    wire_msgs = [strip_internal_fields(m) for m in wire_msgs if isinstance(m, dict)]
+    # Single structural clone when using default pass-through prepare_messages
+    if type(agent.context_engine).prepare_messages is ContextEngine.prepare_messages:
+        wire_msgs = [strip_internal_fields(m) for m in messages if isinstance(m, dict)]
+    else:
+        wire_msgs = [clone_message_for_send(m) for m in messages if isinstance(m, dict)]
+        wire_msgs = agent.context_engine.prepare_messages(
+            wire_msgs,
+            conversation_messages=messages,
+            budget_tokens=ctx_len,
+        )
+        wire_msgs = [strip_internal_fields(m) for m in wire_msgs if isinstance(m, dict)]
     canonicalize_api_tool_calls(wire_msgs)
     sanitize_messages_surrogates(wire_msgs)
 
-    wire_tools = copy.deepcopy(tools) if tools else None
+    wire_tools = clone_message_for_send(tools) if tools else None
     extra_body = dict(provider_cfg.extra_body) if provider_cfg.extra_body else {}
 
     cache_enabled = bool(provider_cfg.prompt_caching) and not is_one_shot_request(wire_msgs, wire_tools)

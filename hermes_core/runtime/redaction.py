@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus, unquote_plus
 
+from hermes_core._accel import NATIVE as _NATIVE
+
 __all__ = [
     "REDACTION_UNAVAILABLE", "REDACT_WALK_DEPTH_MARKER", "REDACT_WALK_MAX_DEPTH",
     "SecretRedactor", "is_secret_field_name", "mask_secret",
@@ -114,8 +116,7 @@ def _mask_nonreusable(token: str) -> str:
     return f"«redacted:{label}…»" if label else "«redacted-secret»"
 
 
-def is_secret_field_name(key: object) -> bool:
-    """Return ``True`` when a mapping field named ``key`` holds a credential."""
+def _is_secret_field_name_py(key: object) -> bool:
     if not isinstance(key, str):
         return False
     folded = key.casefold().strip()
@@ -125,6 +126,15 @@ def is_secret_field_name(key: object) -> bool:
     if norm.endswith("tokens") and norm.startswith(_NON_SECRET_TOKEN_PREFIXES):
         return False
     return norm.endswith(_SECRET_SUFFIXES)
+
+
+def is_secret_field_name(key: object) -> bool:
+    """Return ``True`` when a mapping field named ``key`` holds a credential."""
+    if not isinstance(key, str):
+        return False
+    if _NATIVE is not None:
+        return bool(_NATIVE.is_secret_field_name_fast(key))
+    return _is_secret_field_name_py(key)
 
 
 def _is_ref(value: str) -> bool:
@@ -225,7 +235,7 @@ def _redact_cli_flags(text: str, mask: Callable[[str], str]) -> str:
     return _CLI_FLAG_RE.sub(_sub, text)
 
 
-def redact_text(
+def _redact_text_py(
     text: str,
     *,
     extra_secrets: Sequence[str] = (),
@@ -236,7 +246,6 @@ def redact_text(
     redact_url_credentials: bool = False,
     keep_phone_numbers: bool = True,
 ) -> str:
-    """Redact credentials, private keys, tokens, and caller-supplied ``extra_secrets``."""
     del keep_phone_numbers
     if not text:
         return text
@@ -277,6 +286,49 @@ def redact_text(
     if "eyJ" in text:
         text = _JWT_RE.sub(lambda m: _mask_token(m.group(0)), text)
     return text
+
+
+def redact_text(
+    text: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+    extra_patterns: Sequence[re.Pattern[str]] = (),
+    code_file: bool = False,
+    file_read: bool = False,
+    secret_file: bool = False,
+    redact_url_credentials: bool = False,
+    keep_phone_numbers: bool = True,
+) -> str:
+    """Redact credentials, private keys, tokens, and caller-supplied ``extra_secrets``."""
+    del keep_phone_numbers
+    if not text:
+        return text
+    if not isinstance(text, str):
+        text = str(text)
+    if _NATIVE is not None and not extra_patterns:
+        secrets_list = (
+            extra_secrets
+            if isinstance(extra_secrets, list)
+            else [s for s in extra_secrets if isinstance(s, str)]
+        )
+        updated = _NATIVE.redact_text_fast(
+            text,
+            secrets_list,
+            bool(code_file),
+            bool(file_read),
+            bool(secret_file),
+            bool(redact_url_credentials),
+        )
+        return text if updated is None else updated
+    return _redact_text_py(
+        text,
+        extra_secrets=extra_secrets,
+        extra_patterns=extra_patterns,
+        code_file=code_file,
+        file_read=file_read,
+        secret_file=secret_file,
+        redact_url_credentials=redact_url_credentials,
+    )
 
 
 def redact_structured(
@@ -330,12 +382,11 @@ def redact_terminal_output(
     return redact_text(output, extra_secrets=extra_secrets, extra_patterns=extra_patterns, code_file=not (is_env or is_secret), secret_file=is_secret)
 
 
-def redact_for_egress(
+def _redact_for_egress_py(
     text: str, *, extra_secrets: Sequence[str] = (), extra_patterns: Sequence[re.Pattern[str]] = (), urls: bool = False,
 ) -> str:
-    """Fail-closed egress scrubber for logs, summaries, and remote boundaries."""
     try:
-        scrubbed = redact_text(str(text or ""), extra_secrets=extra_secrets, extra_patterns=extra_patterns, redact_url_credentials=urls)
+        scrubbed = _redact_text_py(str(text or ""), extra_secrets=extra_secrets, extra_patterns=extra_patterns, redact_url_credentials=urls)
         low = scrubbed.lower()
         if "bearer " in low:
             scrubbed = _BEARER_RESIDUE_RE.sub("Bearer [redacted]", scrubbed)
@@ -346,6 +397,25 @@ def redact_for_egress(
         return REDACTION_UNAVAILABLE
 
 
+def redact_for_egress(
+    text: str, *, extra_secrets: Sequence[str] = (), extra_patterns: Sequence[re.Pattern[str]] = (), urls: bool = False,
+) -> str:
+    """Fail-closed egress scrubber for logs, summaries, and remote boundaries."""
+    if _NATIVE is not None and not extra_patterns:
+        try:
+            raw_text = str(text or "")
+            secrets_list = (
+                extra_secrets
+                if isinstance(extra_secrets, list)
+                else [s for s in extra_secrets if isinstance(s, str)]
+            )
+            updated = _NATIVE.redact_for_egress_fast(raw_text, secrets_list, bool(urls))
+            return raw_text if updated is None else updated
+        except Exception:
+            return REDACTION_UNAVAILABLE
+    return _redact_for_egress_py(text, extra_secrets=extra_secrets, extra_patterns=extra_patterns, urls=urls)
+
+
 class SecretRedactor:
     """Per-instance redactor configured from ``AgentConfig`` (zero global state)."""
 
@@ -354,6 +424,7 @@ class SecretRedactor:
     ) -> None:
         self.enabled = bool(enabled)
         self._extra_secrets: tuple[str, ...] = tuple(s for s in extra_secrets if isinstance(s, str) and s)
+        self._extra_secrets_list: list[str] = list(self._extra_secrets)
         self._extra_patterns: tuple[re.Pattern[str], ...] = tuple(
             p if isinstance(p, re.Pattern) else re.compile(p) for p in extra_patterns
         )
@@ -365,7 +436,7 @@ class SecretRedactor:
         if not text or not (self.enabled or force):
             return text
         return redact_text(
-            text, extra_secrets=self._extra_secrets, extra_patterns=self._extra_patterns,
+            text, extra_secrets=self._extra_secrets_list, extra_patterns=self._extra_patterns,
             code_file=code_file, file_read=file_read, secret_file=secret_file, redact_url_credentials=redact_url_credentials,
         )
 

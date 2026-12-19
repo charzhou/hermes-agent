@@ -16,6 +16,7 @@ Every instance is completely self-contained:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import logging
 import threading
@@ -27,6 +28,7 @@ from typing import Any
 
 from hermes_core.agent.async_bridge import arun_conversation as _arun_conversation
 from hermes_core.agent.async_bridge import astream as _astream
+from hermes_core.agent.async_loop import arun_turn_loop
 from hermes_core.agent.auxiliary import AuxiliaryClient
 from hermes_core.agent.compression import ContextCompressor
 from hermes_core.agent.context_engine import DefaultContextEngine
@@ -204,7 +206,7 @@ class AIAgent:
 
         # Locks & lifecycle state
         self._state_lock = threading.RLock()
-        self._turn_lock = threading.RLock()
+        self._turn_lock = threading.Lock()
         self._closed: bool = False
         self._current_turn_id: str = ""
         self._active_turn_token: InterruptToken | None = None
@@ -1074,6 +1076,52 @@ class AIAgent:
                 event_callback=event_callback,
             )
 
+    @contextlib.asynccontextmanager
+    async def _aturn_lock(self) -> AsyncIterator[None]:
+        """Acquire ``_turn_lock`` without blocking the event loop or spawning threads when uncontended."""
+        acquired = self._turn_lock.acquire(blocking=False)
+        while not acquired:
+            fut = asyncio.ensure_future(asyncio.to_thread(self._turn_lock.acquire, True, 0.02))
+            try:
+                acquired = await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                got = await fut
+                if got:
+                    self._turn_lock.release()
+                raise
+        try:
+            yield
+        finally:
+            self._turn_lock.release()
+
+    async def _arun_conversation_native(
+        self,
+        user_message: str,
+        *,
+        conversation_history: list[dict[str, Any]] | None = None,
+        system_message: str | None = None,
+        task_id: str | None = None,
+        event_callback: EventCallback | None = None,
+        _acquired_flag: list[bool] | None = None,
+    ) -> TurnResult:
+        """Execute a turn natively on the event loop while honoring ``_turn_lock`` serialization."""
+        async with self._aturn_lock():
+            if _acquired_flag is not None:
+                _acquired_flag[0] = True
+            if self._closed:
+                raise RuntimeError("AIAgent has been closed")
+            if self._owns_iteration_budget:
+                self.iteration_budget = IterationBudget(max_total=self.config.max_iterations)
+            self._search_ledger = SearchLedger()
+            return await arun_turn_loop(
+                self,
+                user_message,
+                conversation_history=conversation_history,
+                system_message=system_message,
+                task_id=task_id,
+                event_callback=event_callback,
+            )
+
     async def arun_conversation(
         self,
         user_message: str,
@@ -1083,7 +1131,7 @@ class AIAgent:
         task_id: str | None = None,
         event_callback: EventCallback | None = None,
     ) -> TurnResult:
-        """Async wrapper executing :meth:`run_conversation` in a worker thread with cancellation support."""
+        """Execute one conversation turn asynchronously with native event-loop concurrency and cancellation."""
         if self._closed:
             raise RuntimeError("AIAgent has been closed")
         return await _arun_conversation(

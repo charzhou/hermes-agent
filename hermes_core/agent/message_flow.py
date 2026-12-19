@@ -25,6 +25,11 @@ from hermes_core.providers.base import (
     repair_tool_call_arguments,
     sanitize_surrogates,
 )
+from hermes_core.runtime.fast_json import (
+    fast_dumps_bytes,
+    fast_dumps_canonical,
+    fast_loads,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -197,15 +202,23 @@ def sanitize_structure_surrogates(payload: Any) -> bool:
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            for key, value in list(node.items()):
+            for key, value in node.items():
                 if isinstance(value, str):
-                    changed |= _fix_str_field(node, key, sanitize_surrogates)
+                    if not value.isascii():
+                        fixed = sanitize_surrogates(value)
+                        if fixed != value:
+                            node[key] = fixed
+                            changed = True
                 elif isinstance(value, (dict, list)):
                     stack.append(value)
         elif isinstance(node, list):
             for idx, value in enumerate(node):
                 if isinstance(value, str):
-                    changed |= _fix_str_field(node, idx, sanitize_surrogates)
+                    if not value.isascii():
+                        fixed = sanitize_surrogates(value)
+                        if fixed != value:
+                            node[idx] = fixed
+                            changed = True
                 elif isinstance(value, (dict, list)):
                     stack.append(value)
     return changed
@@ -253,9 +266,7 @@ def serialized_messages_bytes(messages: list[dict[str, Any]]) -> int:
     if not isinstance(messages, list) or not messages:
         return 0
     try:
-        return len(
-            json.dumps(messages, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
-        )
+        return len(fast_dumps_bytes(messages, default=str))
     except (TypeError, ValueError):
         return sum(len(str(m)) for m in messages)
 
@@ -272,25 +283,31 @@ def canonicalize_api_tool_calls(api_messages: list[dict[str, Any]]) -> None:
         if not tcs:
             continue
         new_tcs = []
+        changed = False
         for tc in tcs:
             if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
                 fn = tc["function"]
+                raw_name = fn.get("name")
+                coerced_name = coerce_tool_name(raw_name)
                 raw_args = fn.get("arguments", "{}")
                 try:
-                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    args = json.dumps(parsed, separators=(",", ":"), sort_keys=True)
+                    parsed = fast_loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    args = fast_dumps_canonical(parsed)
                 except Exception:
-                    args = repair_tool_call_arguments(raw_args, str(fn.get("name", "?")))
-                tc = {
-                    **tc,
-                    "function": {
-                        **fn,
-                        "name": coerce_tool_name(fn.get("name")),
-                        "arguments": args,
-                    },
-                }
+                    args = repair_tool_call_arguments(raw_args, str(raw_name or "?"))
+                if args != raw_args or coerced_name != raw_name:
+                    changed = True
+                    tc = {
+                        **tc,
+                        "function": {
+                            **fn,
+                            "name": coerced_name,
+                            "arguments": args,
+                        },
+                    }
             new_tcs.append(tc)
-        am["tool_calls"] = new_tcs
+        if changed:
+            am["tool_calls"] = new_tcs
 
 
 # ── Tool-call ID policy & pairing helpers ────────────────────────────────────

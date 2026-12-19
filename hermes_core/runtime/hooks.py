@@ -22,7 +22,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from hermes_core.events import StreamEvent
@@ -52,7 +52,85 @@ KNOWN_HOOKS: frozenset[str] = frozenset({
 FAIL_CLOSED_HOOKS: frozenset[str] = frozenset({"pre_tool_call"})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _CallbackBindPlan:
+    """Pre-analyzed parameter binding plan so ``inspect.signature`` runs once at ``register()``."""
+
+    has_var_kw: bool
+    kw_names: frozenset[str]
+    pos_only_names: tuple[str, ...]
+    single_pos_fallback: bool
+    is_coro_fn: bool
+
+
+def _compile_callback_plan(callback: Callable[..., Any]) -> _CallbackBindPlan:
+    is_coro = inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(_unwrap_callback(callback))
+    try:
+        parameters = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return _CallbackBindPlan(
+            has_var_kw=True,
+            kw_names=frozenset(),
+            pos_only_names=(),
+            single_pos_fallback=False,
+            is_coro_fn=is_coro,
+        )
+
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return _CallbackBindPlan(
+            has_var_kw=True,
+            kw_names=frozenset(),
+            pos_only_names=(),
+            single_pos_fallback=False,
+            is_coro_fn=is_coro,
+        )
+
+    keyword_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    kw_names = frozenset(name for name, p in parameters.items() if p.kind in keyword_kinds)
+    pos_only = tuple(p.name for p in parameters.values() if p.kind == inspect.Parameter.POSITIONAL_ONLY)
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in parameters.values())
+    single_pos_fallback = (
+        not pos_only
+        and not has_var_pos
+        and len(parameters) == 1
+        and next(iter(parameters.values())).kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    )
+    return _CallbackBindPlan(
+        has_var_kw=False,
+        kw_names=kw_names,
+        pos_only_names=pos_only,
+        single_pos_fallback=single_pos_fallback,
+        is_coro_fn=is_coro,
+    )
+
+
+def _bind_with_plan(
+    plan: _CallbackBindPlan,
+    payload: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    if plan.has_var_kw:
+        return (), dict(payload)
+
+    kw_names = plan.kw_names
+    bound_kwargs = {name: value for name, value in payload.items() if name in kw_names} if kw_names else {}
+
+    if plan.pos_only_names:
+        bound_args: list[Any] = []
+        only_one = len(payload) == 1 and len(plan.pos_only_names) == 1
+        for pname in plan.pos_only_names:
+            if pname in payload:
+                bound_args.append(payload[pname])
+            elif only_one:
+                bound_args.append(next(iter(payload.values())))
+        return tuple(bound_args), bound_kwargs
+
+    if not bound_kwargs and plan.single_pos_fallback and len(payload) == 1:
+        return (next(iter(payload.values())),), {}
+
+    return (), bound_kwargs
+
+
+@dataclass(frozen=True, slots=True)
 class HookEntry:
     """Registered callback metadata inside a ``HookRegistry``."""
 
@@ -61,6 +139,7 @@ class HookEntry:
     priority: int = 100
     owner: str | None = None
     seq: int = 0
+    _bind_plan: _CallbackBindPlan | None = field(default=None, repr=False, compare=False)
 
 
 def _unwrap_callback(cb: Callable[..., Any]) -> Callable[..., Any]:
@@ -85,40 +164,19 @@ def _prepare_callback_call(
     payload: dict[str, Any],
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """Bind ``payload`` to ``callback``'s declared signature without rejecting additive fields."""
-    try:
-        parameters = inspect.signature(callback).parameters
-    except (TypeError, ValueError):
-        return (), dict(payload)
+    return _bind_with_plan(_compile_callback_plan(callback), payload)
 
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-        return (), dict(payload)
 
-    keyword_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    pos_only = [p for p in parameters.values() if p.kind == inspect.Parameter.POSITIONAL_ONLY]
-    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in parameters.values())
-
-    bound_kwargs = {
-        name: value
-        for name, value in payload.items()
-        if name in parameters and parameters[name].kind in keyword_kinds
-    }
-
-    if pos_only:
-        bound_args: list[Any] = []
-        for param in pos_only:
-            if param.name in payload:
-                bound_args.append(payload[param.name])
-            elif len(payload) == 1 and len(pos_only) == 1:
-                bound_args.append(next(iter(payload.values())))
-        return tuple(bound_args), bound_kwargs
-
-    # Support e.g. ``lambda e: ...`` registered on ``on_event`` with payload ``{"event": ev}``
-    if not bound_kwargs and not has_var_pos and len(payload) == 1 and len(parameters) == 1:
-        sole_param = next(iter(parameters.values()))
-        if sole_param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
-            return (next(iter(payload.values())),), {}
-
-    return (), bound_kwargs
+def _prepare_entry_call(
+    entry: HookEntry,
+    payload: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any], bool]:
+    """Bind ``payload`` using ``entry``'s cached signature plan -> ``(args, kwargs, is_coro_fn)``."""
+    plan = entry._bind_plan
+    if plan is None:
+        plan = _compile_callback_plan(entry.callback)
+    args, kwargs = _bind_with_plan(plan, payload)
+    return args, kwargs, plan.is_coro_fn
 
 
 def _block_directive(hook_name: str, entry: HookEntry, reason: str) -> dict[str, str]:
@@ -159,6 +217,7 @@ class HookRegistry:
             raise ValueError("hook_name must be a non-empty string")
         if not callable(callback):
             raise TypeError(f"Hook callback must be callable, got {type(callback).__name__}")
+        bind_plan = _compile_callback_plan(callback)
         with self._lock:
             self._seq += 1
             entry = HookEntry(
@@ -167,6 +226,7 @@ class HookRegistry:
                 priority=priority,
                 owner=owner,
                 seq=self._seq,
+                _bind_plan=bind_plan,
             )
             bucket = self._hooks.setdefault(hook_name, [])
             bucket.append(entry)
@@ -267,7 +327,7 @@ class HookRegistry:
         entry: HookEntry,
         payload: dict[str, Any],
     ) -> Any:
-        args, kwargs = _prepare_callback_call(entry.callback, payload)
+        args, kwargs, _ = _prepare_entry_call(entry, payload)
         timeout = self._callback_timeout
 
         def _invoke() -> Any:
@@ -340,14 +400,11 @@ class HookRegistry:
         entry: HookEntry,
         payload: dict[str, Any],
     ) -> Any:
-        args, call_kwargs = _prepare_callback_call(entry.callback, payload)
+        args, call_kwargs, is_coro_fn = _prepare_entry_call(entry, payload)
         timeout = self._callback_timeout
         if timeout is None:
             return await aresolve_maybe_awaitable(entry.callback(*args, **call_kwargs))
 
-        is_coro_fn = inspect.iscoroutinefunction(entry.callback) or inspect.iscoroutinefunction(
-            _unwrap_callback(entry.callback)
-        )
         if is_coro_fn:
             try:
                 return await asyncio.wait_for(entry.callback(*args, **call_kwargs), timeout=timeout)

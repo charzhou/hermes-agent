@@ -22,6 +22,7 @@ from hermes_core.runtime.async_utils import (
     aresolve_maybe_awaitable,
     resolve_maybe_awaitable,
 )
+from hermes_core.runtime.fast_json import fast_dumps, fast_loads
 from hermes_core.runtime.redaction import redact_terminal_output, redact_text
 from hermes_core.tools.registry import (
     MAX_TOOL_ERROR_CHARS,
@@ -266,71 +267,186 @@ def _normalize_json_strings_for_schema(
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class _PropCoercionSpec:
+    prop_schema: dict[str, Any]
+    expected: Any
+    allows_null: bool
+    needs_container_norm: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _CoercionPlan:
+    parameters: dict[str, Any]
+    props: dict[str, _PropCoercionSpec]
+    needs_unrename: bool
+
+
+def _schema_needs_unrename(schema: Any, root: Any, seen: Optional[set[int]] = None) -> bool:
+    from hermes_core.tools.schemas import _collect_branch_properties, _rename_property_keys
+
+    if not isinstance(schema, dict):
+        return False
+    visited = seen if seen is not None else set()
+    if id(schema) in visited:
+        return False
+    visited.add(id(schema))
+
+    resolved = resolve_local_schema_ref(schema, root)
+    if not isinstance(resolved, dict):
+        return False
+    props = _collect_branch_properties(resolved, root)
+    if props:
+        if _rename_property_keys(props, "<check>"):
+            return True
+        for sub in props.values():
+            if isinstance(sub, dict) and _schema_needs_unrename(sub, root, visited):
+                return True
+    items = resolved.get("items")
+    if isinstance(items, dict) and _schema_needs_unrename(items, root, visited):
+        return True
+    return False
+
+
+def _container_schema_needs_norm(prop_schema: dict[str, Any], root: dict[str, Any]) -> bool:
+    """True only when an array/object property may contain nested arrays/objects needing JSON-string normalization."""
+    resolved = resolve_local_schema_ref(prop_schema, root)
+    if not isinstance(resolved, dict):
+        return False
+    t = resolved.get("type")
+    if t == "array":
+        items = resolved.get("items")
+        if not isinstance(items, dict):
+            return False
+        items_resolved = resolve_local_schema_ref(items, root)
+        if not isinstance(items_resolved, dict):
+            return False
+        it = items_resolved.get("type")
+        if it in ("string", "integer", "number", "boolean", "null"):
+            return False
+        return True
+    if t == "object":
+        return isinstance(resolved.get("properties"), dict)
+    return True
+
+
+def _compile_coercion_plan(schema: Optional[dict[str, Any]]) -> Optional[_CoercionPlan]:
+    parameters = (schema or {}).get("parameters") or {}
+    properties = parameters.get("properties")
+    if not isinstance(properties, dict) or not properties:
+        return None
+    specs: dict[str, _PropCoercionSpec] = {}
+    for key, raw_prop in properties.items():
+        if not isinstance(raw_prop, dict):
+            continue
+        prop_schema = resolve_local_schema_ref(raw_prop, parameters)
+        expected = prop_schema.get("type") or _union_branch_types(prop_schema, parameters)
+        allows_null = _schema_allows_null(prop_schema)
+        needs_norm = (
+            expected in ("array", "object")
+            and _container_schema_needs_norm(prop_schema, parameters)
+        )
+        specs[key] = _PropCoercionSpec(
+            prop_schema=prop_schema,
+            expected=expected,
+            allows_null=allows_null,
+            needs_container_norm=needs_norm,
+        )
+    return _CoercionPlan(
+        parameters=parameters,
+        props=specs,
+        needs_unrename=_schema_needs_unrename(parameters, parameters),
+    )
+
+
+def _coerce_with_plan(plan: _CoercionPlan, args: dict[str, Any]) -> dict[str, Any]:
+    if plan.needs_unrename:
+        try:
+            args = unrename_tool_args(plan.parameters, args)
+        except Exception:
+            pass
+
+    props = plan.props
+    parameters = plan.parameters
+    result: Optional[dict[str, Any]] = None
+
+    for key, value in args.items():
+        spec = props.get(key)
+        if spec is None:
+            continue
+        expected = spec.expected
+        is_container = isinstance(value, (list, tuple))
+
+        if expected == "array" and value is not None and not is_container:
+            if result is None:
+                result = dict(args)
+            if isinstance(value, str):
+                coerced = _coerce_value(
+                    value, expected, schema=spec.prop_schema, root_schema=parameters
+                )
+                result[key] = coerced if coerced is not value else [value]
+            else:
+                result[key] = [value]
+            continue
+
+        if not isinstance(value, str):
+            if spec.needs_container_norm and (
+                (expected == "array" and is_container)
+                or (expected == "object" and isinstance(value, dict))
+            ):
+                normalized = _normalize_json_strings_for_schema(
+                    value, spec.prop_schema, root_schema=parameters
+                )
+                if normalized is not value:
+                    if result is None:
+                        result = dict(args)
+                    result[key] = normalized
+            continue
+
+        if not expected and not spec.allows_null:
+            continue
+        if expected == "string":
+            continue
+        coerced = _coerce_value(
+            value, expected, schema=spec.prop_schema, root_schema=parameters
+        )
+        if coerced is not value:
+            if result is None:
+                result = dict(args)
+            if isinstance(coerced, (list, tuple, dict)):
+                coerced = _normalize_json_strings_for_schema(
+                    coerced, spec.prop_schema, root_schema=parameters
+                )
+            result[key] = coerced
+    return result if result is not None else args
+
+
 def coerce_tool_args(
     registry: ToolRegistry,
     tool_name: str,
     args: dict[str, Any],
+    *,
+    entry: Optional[ToolEntry] = None,
 ) -> dict[str, Any]:
     """Coerce string-typed model arguments to the types declared in *registry*'s schema."""
     if not args or not isinstance(args, dict):
         return args
 
-    schema = registry.get_schema(tool_name)
-    parameters = (schema or {}).get("parameters") or {}
-    properties = parameters.get("properties")
-    if not isinstance(properties, dict) or not properties:
+    resolved_entry = entry if entry is not None else registry.get(tool_name)
+    if resolved_entry is not None:
+        plan = resolved_entry._coercion_plan
+        if plan is None:
+            plan = _compile_coercion_plan(resolved_entry.schema)
+            resolved_entry._coercion_plan = plan if plan is not None else False
+        if not plan:
+            return args
+        return _coerce_with_plan(plan, args)
+
+    schema = registry._get_schema_readonly(tool_name)
+    plan = _compile_coercion_plan(schema)
+    if plan is None:
         return args
-
-    try:
-        args = unrename_tool_args(parameters, args)
-    except Exception:
-        pass
-
-    result = dict(args)
-    for key, value in list(result.items()):
-        prop_schema = properties.get(key)
-        if not isinstance(prop_schema, dict):
-            continue
-        prop_schema = resolve_local_schema_ref(prop_schema, parameters)
-        expected = prop_schema.get("type") or _union_branch_types(
-            prop_schema, parameters
-        )
-        is_container = isinstance(value, (list, tuple))
-
-        if expected == "array" and value is not None and not is_container:
-            if isinstance(value, str):
-                coerced = _coerce_value(
-                    value, expected, schema=prop_schema, root_schema=parameters
-                )
-                if coerced is not value:
-                    result[key] = coerced
-                    continue
-                result[key] = [value]
-                continue
-            result[key] = [value]
-            continue
-
-        if not isinstance(value, str):
-            if (expected == "array" and is_container) or (
-                expected == "object" and isinstance(value, dict)
-            ):
-                result[key] = _normalize_json_strings_for_schema(
-                    value, prop_schema, root_schema=parameters
-                )
-            continue
-
-        if not expected and not _schema_allows_null(prop_schema):
-            continue
-        coerced = _coerce_value(
-            value, expected, schema=prop_schema, root_schema=parameters
-        )
-        if coerced is not value:
-            result[key] = coerced
-            if isinstance(coerced, (list, tuple, dict)):
-                result[key] = _normalize_json_strings_for_schema(
-                    coerced, prop_schema, root_schema=parameters
-                )
-    return result
+    return _coerce_with_plan(plan, args)
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +611,7 @@ def flag_unknown_args(result: Any, name: str, unknown: list[str], valid: str) ->
     if not unknown or not isinstance(result, str):
         return result
     try:
-        payload = json.loads(result)
+        payload = fast_loads(result)
     except ValueError:
         return result
     if not isinstance(payload, dict):
@@ -508,28 +624,33 @@ def flag_unknown_args(result: Any, name: str, unknown: list[str], valid: str) ->
     if previous and (not isinstance(previous, str) or warning in previous):
         return result
     payload["_warning"] = f"{previous}\n{warning}" if previous else warning
-    return json.dumps(payload, ensure_ascii=False)
+    return fast_dumps(payload)
 
 
 # ---------------------------------------------------------------------------
 # Handler invocation & redaction helpers
 # ---------------------------------------------------------------------------
 
+_CTX_KW_NAMES = ("ctx", "context", "task_id", "session_id", "turn_id", "tool_call_id")
 
-def _invoke_handler_raw(
-    handler: Any,
-    args: dict[str, Any],
-    ctx: ToolExecutionContext,
-) -> Any:
-    """Invoke *handler* adapting cleanly to ``(args, ctx)``, ``(args)``, or ``**kwargs``."""
+
+@dataclass(frozen=True, slots=True)
+class _HandlerCallPlan:
+    """Pre-analyzed handler invocation strategy so ``inspect.signature`` runs once."""
+
+    mode: str  # "no_args" | "args_ctx" | "args_only" | "args_var_kw" | "args_kw" | "kw_var_kw" | "kw_only"
+    kw_names: tuple[str, ...] = ()
+
+
+def _compile_handler_plan(handler: Any) -> _HandlerCallPlan:
     try:
         sig = inspect.signature(handler)
     except (TypeError, ValueError):
-        return handler(args, ctx)
+        return _HandlerCallPlan("args_ctx")
 
     params = list(sig.parameters.values())
     if not params:
-        return handler()
+        return _HandlerCallPlan("no_args")
 
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
     pos_capable = [
@@ -543,61 +664,97 @@ def _invoke_handler_raw(
         )
     ]
 
-    # Keyword-only handler: pass named kwargs from context + args.
     if not pos_capable:
-        extras: dict[str, Any] = {
-            "args": args,
-            "ctx": ctx,
-            "context": ctx,
-            "session_id": ctx.session_id,
-            "turn_id": ctx.turn_id,
-            "tool_call_id": ctx.tool_call_id,
-            "task_id": ctx.task_id,
-        }
         if has_var_kw:
-            return handler(**extras)
-        accepted = {k: v for k, v in extras.items() if k in sig.parameters}
-        return handler(**accepted)
+            return _HandlerCallPlan("kw_var_kw")
+        accepted = tuple(k for k in ("args",) + _CTX_KW_NAMES if k in sig.parameters)
+        return _HandlerCallPlan("kw_only", accepted)
 
-    # First positional argument is always ``args``.
     first_name = pos_capable[0].name
     if len(pos_capable) >= 2:
         second = pos_capable[1]
-        if second.kind is inspect.Parameter.VAR_POSITIONAL or second.name in (
-            "ctx",
-            "context",
-        ):
-            return handler(args, ctx)
+        if second.kind is inspect.Parameter.VAR_POSITIONAL or second.name in ("ctx", "context"):
+            return _HandlerCallPlan("args_ctx")
 
-    # Build optional keyword context arguments without colliding with position 0.
-    context_kwargs: dict[str, Any] = {
+    if has_var_kw:
+        return _HandlerCallPlan("args_var_kw")
+
+    accepted_kw = tuple(
+        k
+        for k in _CTX_KW_NAMES
+        if k != first_name
+        and k in sig.parameters
+        and sig.parameters[k].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    )
+    if accepted_kw:
+        return _HandlerCallPlan("args_kw", accepted_kw)
+    if len(pos_capable) >= 2 and pos_capable[1].default is inspect.Parameter.empty:
+        return _HandlerCallPlan("args_ctx")
+    return _HandlerCallPlan("args_only")
+
+
+def _invoke_with_plan(
+    plan: _HandlerCallPlan,
+    handler: Any,
+    args: dict[str, Any],
+    ctx: ToolExecutionContext,
+) -> Any:
+    mode = plan.mode
+    if mode == "args_ctx":
+        return handler(args, ctx)
+    if mode == "args_only":
+        return handler(args)
+    if mode == "no_args":
+        return handler()
+    if mode == "args_var_kw":
+        return handler(args, ctx=ctx, task_id=ctx.task_id, session_id=ctx.session_id)
+    if mode == "args_kw":
+        ctx_map = {
+            "ctx": ctx,
+            "context": ctx,
+            "task_id": ctx.task_id,
+            "session_id": ctx.session_id,
+            "turn_id": ctx.turn_id,
+            "tool_call_id": ctx.tool_call_id,
+        }
+        return handler(args, **{k: ctx_map[k] for k in plan.kw_names})
+    extras = {
+        "args": args,
         "ctx": ctx,
         "context": ctx,
-        "task_id": ctx.task_id,
         "session_id": ctx.session_id,
         "turn_id": ctx.turn_id,
         "tool_call_id": ctx.tool_call_id,
+        "task_id": ctx.task_id,
     }
-    context_kwargs.pop(first_name, None)
+    if mode == "kw_var_kw":
+        return handler(**extras)
+    return handler(**{k: extras[k] for k in plan.kw_names})
 
-    if has_var_kw:
-        return handler(args, ctx=ctx, task_id=ctx.task_id, session_id=ctx.session_id)
 
-    accepted_kw = {
-        k: v
-        for k, v in context_kwargs.items()
-        if k in sig.parameters
-        and sig.parameters[k].kind
-        in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    }
-    if accepted_kw:
-        return handler(args, **accepted_kw)
-    if len(pos_capable) >= 2 and pos_capable[1].default is inspect.Parameter.empty:
-        return handler(args, ctx)
-    return handler(args)
+def _invoke_handler_raw(
+    handler: Any,
+    args: dict[str, Any],
+    ctx: ToolExecutionContext,
+    *,
+    entry: Optional[ToolEntry] = None,
+    use_async_slot: bool = False,
+) -> Any:
+    """Invoke *handler* adapting cleanly to ``(args, ctx)``, ``(args)``, or ``**kwargs``."""
+    if entry is not None:
+        if use_async_slot:
+            plan = entry._async_handler_plan
+            if plan is None:
+                plan = _compile_handler_plan(handler)
+                entry._async_handler_plan = plan
+        else:
+            plan = entry._handler_plan
+            if plan is None:
+                plan = _compile_handler_plan(handler)
+                entry._handler_plan = plan
+        return _invoke_with_plan(plan, handler, args, ctx)
+    return _invoke_with_plan(_compile_handler_plan(handler), handler, args, ctx)
 
 
 def _redact_string(
@@ -697,7 +854,7 @@ def _redact_tool_output(
     # while recursively redacting EVERY other string value inside the envelope!
     if '"__hermes_multimodal__"' in result or '"_multimodal"' in result:
         try:
-            payload = json.loads(result)
+            payload = fast_loads(result)
         except ValueError:
             payload = None
         if isinstance(payload, dict) and (
@@ -707,7 +864,7 @@ def _redact_tool_output(
             redacted = _redact_multimodal_obj(
                 payload, tool_name=tool_name, args=args, ctx=ctx
             )
-            return json.dumps(redacted, ensure_ascii=False, default=str)
+            return fast_dumps(redacted, default=str)
     return _redact_string(result, tool_name=tool_name, args=args, ctx=ctx)
 
 
@@ -719,7 +876,7 @@ def _parse_arguments(arguments: Any) -> tuple[Optional[dict[str, Any]], Optional
         if not stripped:
             return {}, None
         try:
-            parsed = json.loads(stripped)
+            parsed = fast_loads(stripped)
         except ValueError as exc:
             return None, tool_error(f"Invalid JSON tool arguments: {exc}")
         if not isinstance(parsed, dict):
@@ -838,7 +995,7 @@ async def _run_pre_hooks_async(
     """Async sequential ``pre_tool_call`` pipeline with timeout & fail-closed guarantees."""
     import asyncio
 
-    from hermes_core.runtime.hooks import _prepare_callback_call
+    from hermes_core.runtime.hooks import _prepare_entry_call
 
     entries = hook_reg.list_hooks("pre_tool_call")
     if not entries:
@@ -857,8 +1014,8 @@ async def _run_pre_hooks_async(
             "ctx": ctx,
         }
         try:
-            call_args, call_kwargs = _prepare_callback_call(entry.callback, payload)
-            if inspect.iscoroutinefunction(entry.callback):
+            call_args, call_kwargs, is_coro = _prepare_entry_call(entry, payload)
+            if is_coro:
                 coro = entry.callback(*call_args, **call_kwargs)
                 res = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
             elif timeout is not None:
@@ -891,7 +1048,7 @@ async def _run_pre_hooks_async(
 def _extract_result_status(result_str: str) -> tuple[str, Optional[str]]:
     if '"error"' in result_str:
         try:
-            parsed = json.loads(result_str)
+            parsed = fast_loads(result_str)
             if isinstance(parsed, dict) and parsed.get("error"):
                 return "error", str(parsed["error"])
         except ValueError:
@@ -1086,7 +1243,7 @@ class ToolExecutor:
                 "",
             )
 
-        args = coerce_tool_args(self._registry, tool_name, args)
+        args = coerce_tool_args(self._registry, tool_name, args, entry=entry)
         refusal, unknown, valid = check_tool_args(
             self._registry, entry, args, ctx=ctx
         )
@@ -1114,7 +1271,7 @@ class ToolExecutor:
                 normalized = _redact_multimodal_obj(
                     normalized, tool_name=tool_name, args=args, ctx=ctx
                 )
-            return json.dumps(normalized, ensure_ascii=False, default=str)
+            return fast_dumps(normalized, default=str)
         if unknown:
             normalized = flag_unknown_args(normalized, tool_name, unknown, valid)
         normalized = _bound_json_error_result(
@@ -1224,7 +1381,7 @@ class ToolExecutor:
         status = "ok"
         error_msg: Optional[str] = None
         try:
-            raw_res = _invoke_handler_raw(entry.handler, args, eff_ctx)
+            raw_res = _invoke_handler_raw(entry.handler, args, eff_ctx, entry=entry)
             resolved_res = resolve_maybe_awaitable(raw_res)
             output = self._finalize_output(
                 resolved_res,
@@ -1389,8 +1546,15 @@ class ToolExecutor:
         error_msg: Optional[str] = None
         try:
             async_handler = getattr(entry.handler, "_hermes_async_handler", None)
-            target_handler = async_handler if callable(async_handler) else entry.handler
-            raw_res = _invoke_handler_raw(target_handler, args, eff_ctx)
+            use_async = callable(async_handler)
+            target_handler = async_handler if use_async else entry.handler
+            raw_res = _invoke_handler_raw(
+                target_handler,
+                args,
+                eff_ctx,
+                entry=entry,
+                use_async_slot=use_async,
+            )
             resolved_res = await aresolve_maybe_awaitable(raw_res)
             output = self._finalize_output(
                 resolved_res,

@@ -450,8 +450,80 @@ class LLMClient(ABC):
     ) -> LLMResponse:
         """Execute a single model turn (streaming or non-streaming) and return a normalized :class:`LLMResponse`."""
 
+    async def acomplete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
+        reasoning: dict[str, Any] | str | None = None,
+        reasoning_effort: str | None = None,
+        service_tier: str | None = None,
+        stream: bool = True,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_thinking_delta: Callable[[str], None] | None = None,
+        on_tool_call_start: Callable[[str], None] | None = None,
+        on_first_delta: Callable[[], None] | None = None,
+        is_interrupted: Callable[[], bool] | None = None,
+        callbacks: StreamCallbacks | None = None,
+        prompt_cache: bool = True,
+        cache_ttl: str = "5m",
+        static_system_prefix: str | None = None,
+        session_id: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        stream_stale_timeout: float | None = None,
+    ) -> LLMResponse:
+        """Async counterpart to :meth:`complete`.
+
+        Subclasses supporting native async HTTP/SDK clients may override this
+        method to avoid thread-pool hops; the default bridges :meth:`complete`
+        via ``asyncio.to_thread`` so all synchronous clients work transparently.
+        """
+        import asyncio
+
+        return await asyncio.to_thread(
+            self.complete,
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            reasoning=reasoning,
+            reasoning_effort=reasoning_effort,
+            service_tier=service_tier,
+            stream=stream,
+            on_text_delta=on_text_delta,
+            on_thinking_delta=on_thinking_delta,
+            on_tool_call_start=on_tool_call_start,
+            on_first_delta=on_first_delta,
+            is_interrupted=is_interrupted,
+            callbacks=callbacks,
+            prompt_cache=prompt_cache,
+            cache_ttl=cache_ttl,
+            static_system_prefix=static_system_prefix,
+            session_id=session_id,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            timeout=timeout,
+            stream_stale_timeout=stream_stale_timeout,
+        )
+
     def close(self) -> None:
         """Release underlying HTTP or SDK client resources."""
+
+    async def aclose(self) -> None:
+        """Async counterpart to :meth:`close`."""
+        self.close()
 
     def __enter__(self) -> LLMClient:
         return self

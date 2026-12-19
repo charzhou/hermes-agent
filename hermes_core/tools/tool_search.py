@@ -27,6 +27,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Literal, Optional
 
+from hermes_core._accel import NATIVE as _NATIVE
 from hermes_core.tools.registry import ToolRegistry, tool_error
 from hermes_core.tools.toolsets import CORE_TOOL_NAMES
 
@@ -93,6 +94,8 @@ def _fallback_stem(token: str) -> str:
 @functools.lru_cache(maxsize=16384)
 def _stem(token: str) -> str:
     """Pure, thread-safe Snowball English stemming for one lowercased token."""
+    if _NATIVE is not None:
+        return str(_NATIVE.stem_word_fast(token))
     stemmer = _get_thread_stemmer()
     if stemmer:
         return str(stemmer.stemWord(token))
@@ -100,11 +103,17 @@ def _stem(token: str) -> str:
 
 
 def _words(text: str) -> list[str]:
+    if _NATIVE is not None:
+        return list(_NATIVE.split_words_fast(text))
     return _TOKEN_RE.findall(_CAMEL.sub(" ", text).lower())
 
 
 def _tokenize(text: str) -> list[str]:
-    return [_stem(word) for word in _words(text)] if text else []
+    if not text:
+        return []
+    if _NATIVE is not None:
+        return list(_NATIVE.tokenize_stem_fast(text))
+    return [_stem(word) for word in _words(text)]
 
 
 _STOP: frozenset[str] = frozenset(
@@ -162,10 +171,13 @@ def _listing_group_label(source_name: str) -> str:
     return (source_name or "other").removeprefix("mcp-")
 
 
+_NAME_SEP_TABLE = str.maketrans("_.:-", "    ")
+
+
 def _entry_search_text(td: dict[str, Any], source_label: str = "") -> str:
     fn = _fn(td)
     name = str(fn.get("name", "")).removeprefix("mcp__").removeprefix("mcp_")
-    name_words = re.sub(r"[_.:-]", " ", name)
+    name_words = name.translate(_NAME_SEP_TABLE)
     extra = source_label if source_label and source_label not in name_words.split() else ""
     params = fn.get("parameters")
     props = params.get("properties") if isinstance(params, dict) else None
@@ -195,20 +207,30 @@ class CatalogEntry:
 
     def __post_init__(self) -> None:
         text = _entry_search_text(self.schema, self.source_name.removeprefix("mcp-"))
-        text_tokens = _tokenize(f"{text} {self.display_name}")
-        hint_tokens = _tokenize(self.search_hint)
-        name_tokens = _tokenize(self.name.rsplit("__", 1)[-1])
+        if _NATIVE is not None:
+            tf_dict, fields_dict, doc_len = _NATIVE.build_catalog_entry_stats_fast(
+                f"{text} {self.display_name}",
+                self.search_hint,
+                self.name.rsplit("__", 1)[-1],
+            )
+            self.term_freqs = Counter(tf_dict)
+            self.fields = fields_dict
+            self.doc_len = doc_len
+        else:
+            text_tokens = _tokenize(f"{text} {self.display_name}")
+            hint_tokens = _tokenize(self.search_hint)
+            name_tokens = _tokenize(self.name.rsplit("__", 1)[-1])
 
-        self.term_freqs = Counter(text_tokens)
-        for tok in hint_tokens:
-            self.term_freqs[tok] += 2
-        for tok in name_tokens:
-            self.term_freqs[tok] += 3
-        self.doc_len = max(1, sum(self.term_freqs.values()))
+            self.term_freqs = Counter(text_tokens)
+            for tok in hint_tokens:
+                self.term_freqs[tok] += 2
+            for tok in name_tokens:
+                self.term_freqs[tok] += 3
+            self.doc_len = max(1, sum(self.term_freqs.values()))
 
-        self.fields = dict.fromkeys(text_tokens, _TEXT_WEIGHT)
-        self.fields.update(dict.fromkeys(hint_tokens, _HINT_WEIGHT))
-        self.fields.update(dict.fromkeys(name_tokens, _NAME_WEIGHT))
+            self.fields = dict.fromkeys(text_tokens, _TEXT_WEIGHT)
+            self.fields.update(dict.fromkeys(hint_tokens, _HINT_WEIGHT))
+            self.fields.update(dict.fromkeys(name_tokens, _NAME_WEIGHT))
         actions = _actions_table()
         self.actions = {
             t for t, weight in self.fields.items() if weight > _TEXT_WEIGHT and t in actions
@@ -291,7 +313,45 @@ def build_catalog(
     registry: Optional[ToolRegistry] = None,
 ) -> list[CatalogEntry]:
     """Build a searchable ``CatalogEntry`` list from OpenAI tool definitions."""
-    catalog: list[CatalogEntry] = []
+    if _NATIVE is not None and len(tool_defs) >= 8:
+        prepared: list[tuple[str, str, dict[str, Any], SourceKind, str, str]] = []
+        batch_inputs: list[tuple[str, str, str]] = []
+        for td in tool_defs:
+            fn = _fn(td)
+            name = fn.get("name")
+            if not name or not isinstance(name, str):
+                continue
+            source, source_name = _classify_source(name, registry)
+            entry = registry.get(name) if registry is not None else None
+            hint = entry.search_hint if entry is not None else ""
+            desc = str(fn.get("description") or "")
+            prepared.append((name, desc, td, source, source_name, hint))
+            text = _entry_search_text(td, source_name.removeprefix("mcp-"))
+            batch_inputs.append((text, hint, name.rsplit("__", 1)[-1]))
+        if not prepared:
+            return []
+        stats_list = _NATIVE.build_catalog_batch_stats_fast(batch_inputs)
+        actions = _actions_table()
+        catalog: list[CatalogEntry] = []
+        for (name, desc, td, source, source_name, hint), (tf_dict, fields_dict, doc_len) in zip(
+            prepared, stats_list
+        ):
+            ce = object.__new__(CatalogEntry)
+            ce.name = name
+            ce.description = desc
+            ce.schema = td
+            ce.source = source
+            ce.source_name = source_name
+            ce.search_hint = hint
+            ce.display_name = ""
+            ce.term_freqs = Counter(tf_dict)
+            ce.fields = fields_dict
+            ce.doc_len = doc_len
+            ce.actions = {t for t, w in fields_dict.items() if w > _TEXT_WEIGHT and t in actions}
+            catalog.append(ce)
+        return catalog
+
+    catalog = []
     for td in tool_defs:
         fn = _fn(td)
         name = fn.get("name")

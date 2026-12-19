@@ -7,7 +7,6 @@ reads environment variables.
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import threading
@@ -24,8 +23,8 @@ from hermes_core.persistence.base import (
     SessionStore,
     extract_searchable_text,
     make_snippet,
-    normalize_message_dict,
 )
+from hermes_core.runtime.fast_json import fast_dumps, fast_loads
 
 __all__ = ["SQLiteSessionStore"]
 
@@ -160,16 +159,73 @@ def _sanitize_fts5_query(raw_query: str) -> str:
 
 
 def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
+    return fast_dumps(value)
 
 
 def _json_loads(raw: str | None, default: Any) -> Any:
     if raw is None:
         return default
     try:
-        return json.loads(raw)
+        return fast_loads(raw)
     except (ValueError, TypeError):
         return default
+
+
+_INSERT_MESSAGE_SQL = """
+INSERT INTO messages (
+    tenant_id, session_id, msg_index, role, content_json, searchable_text,
+    tool_call_id, tool_calls_json, tool_name, reasoning,
+    reasoning_details_json, finish_reason, token_count, timestamp,
+    metadata_json, extra_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def _as_message_mapping(message: Mapping[str, Any] | MessageRecord) -> Mapping[str, Any]:
+    if isinstance(message, MessageRecord):
+        return message.to_api_message()
+    return message
+
+
+def _build_message_row_tuple(
+    session_id: str,
+    msg_index: int,
+    raw_msg: Mapping[str, Any] | MessageRecord,
+    now: float,
+    *,
+    tenant_id: str = "",
+) -> tuple[Any, ...]:
+    msg = _as_message_mapping(raw_msg)
+    content = msg.get("content")
+    searchable = content if isinstance(content, str) else extract_searchable_text(content)
+    tool_calls = msg.get("tool_calls")
+    tool_name = msg.get("tool_name") or msg.get("name")
+    reasoning = msg.get("reasoning")
+    reasoning_details = msg.get("reasoning_details")
+    raw_ts = msg.get("timestamp")
+    ts = now if raw_ts is None else float(raw_ts)
+    metadata = msg.get("metadata")
+    meta_json = _json_dumps(dict(metadata)) if isinstance(metadata, Mapping) and metadata else "{}"
+    extra_fields = {k: v for k, v in msg.items() if k not in _PRIMARY_MESSAGE_KEYS}
+    extra_json = _json_dumps(extra_fields) if extra_fields else "{}"
+    return (
+        tenant_id,
+        session_id,
+        msg_index,
+        str(msg.get("role", "user")),
+        _json_dumps(content) if content is not None else None,
+        searchable,
+        msg.get("tool_call_id"),
+        _json_dumps(tool_calls) if tool_calls is not None else None,
+        str(tool_name) if tool_name is not None else None,
+        str(reasoning) if reasoning is not None else None,
+        _json_dumps(reasoning_details) if reasoning_details is not None else None,
+        msg.get("finish_reason"),
+        msg.get("token_count"),
+        ts,
+        meta_json,
+        extra_json,
+    )
 
 
 def _count_tool_calls(messages: Sequence[Mapping[str, Any]]) -> int:
@@ -330,50 +386,31 @@ class SQLiteSessionStore(SessionStore):
         self,
         session_id: str,
         msg_index: int,
-        msg: Mapping[str, Any],
+        msg: Mapping[str, Any] | MessageRecord,
         now: float,
         *,
         tenant_id: str = "",
     ) -> None:
-        content = msg.get("content")
-        searchable = extract_searchable_text(content)
-        tool_calls = msg.get("tool_calls")
-        tool_name = msg.get("tool_name") or msg.get("name")
-        reasoning = msg.get("reasoning")
-        reasoning_details = msg.get("reasoning_details")
-        raw_ts = msg.get("timestamp")
-        ts = now if raw_ts is None else float(raw_ts)
-        metadata = msg.get("metadata") if isinstance(msg.get("metadata"), Mapping) else {}
-        extra_fields = {k: v for k, v in msg.items() if k not in _PRIMARY_MESSAGE_KEYS}
-
         self._conn.execute(
-            """
-            INSERT INTO messages (
-                tenant_id, session_id, msg_index, role, content_json, searchable_text,
-                tool_call_id, tool_calls_json, tool_name, reasoning,
-                reasoning_details_json, finish_reason, token_count, timestamp,
-                metadata_json, extra_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                tenant_id,
-                session_id,
-                msg_index,
-                str(msg.get("role", "user")),
-                _json_dumps(content) if content is not None else None,
-                searchable,
-                msg.get("tool_call_id"),
-                _json_dumps(tool_calls) if tool_calls is not None else None,
-                str(tool_name) if tool_name is not None else None,
-                str(reasoning) if reasoning is not None else None,
-                _json_dumps(reasoning_details) if reasoning_details is not None else None,
-                msg.get("finish_reason"),
-                msg.get("token_count"),
-                ts,
-                _json_dumps(dict(metadata)),
-                _json_dumps(extra_fields),
-            ),
+            _INSERT_MESSAGE_SQL,
+            _build_message_row_tuple(session_id, msg_index, msg, now, tenant_id=tenant_id),
         )
+
+    def _insert_message_rows_batch(
+        self,
+        session_id: str,
+        messages: Sequence[Mapping[str, Any] | MessageRecord],
+        now: float,
+        *,
+        tenant_id: str = "",
+    ) -> None:
+        if not messages:
+            return
+        rows = [
+            _build_message_row_tuple(session_id, idx, m, now, tenant_id=tenant_id)
+            for idx, m in enumerate(messages)
+        ]
+        self._conn.executemany(_INSERT_MESSAGE_SQL, rows)
 
     def create_session(
         self,
@@ -503,14 +540,12 @@ class SQLiteSessionStore(SessionStore):
                     "DELETE FROM messages WHERE tenant_id = ? AND session_id = ?",
                     (effective_tenant, record.session_id),
                 )
-                for idx, raw_msg in enumerate(record.messages):
-                    self._insert_message_row(
-                        record.session_id,
-                        idx,
-                        normalize_message_dict(raw_msg),
-                        now,
-                        tenant_id=effective_tenant,
-                    )
+                self._insert_message_rows_batch(
+                    record.session_id,
+                    record.messages,
+                    now,
+                    tenant_id=effective_tenant,
+                )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -523,7 +558,7 @@ class SQLiteSessionStore(SessionStore):
         *,
         tenant_id: str = "",
     ) -> None:
-        msg = normalize_message_dict(message)
+        msg = _as_message_mapping(message)
         now = time.time()
         added_tools = len(msg["tool_calls"]) if isinstance(msg.get("tool_calls"), list) else 0
         with self._lock:
@@ -566,9 +601,9 @@ class SQLiteSessionStore(SessionStore):
         *,
         tenant_id: str = "",
     ) -> None:
-        normalized = [normalize_message_dict(m) for m in messages]
+        msg_mappings = [_as_message_mapping(m) for m in messages]
         now = time.time()
-        tc_count = _count_tool_calls(normalized)
+        tc_count = _count_tool_calls(msg_mappings)
         with self._lock:
             self._ensure_open()
             self._begin()
@@ -587,8 +622,7 @@ class SQLiteSessionStore(SessionStore):
                     "DELETE FROM messages WHERE tenant_id = ? AND session_id = ?",
                     (tenant_id, session_id),
                 )
-                for idx, msg in enumerate(normalized):
-                    self._insert_message_row(session_id, idx, msg, now, tenant_id=tenant_id)
+                self._insert_message_rows_batch(session_id, msg_mappings, now, tenant_id=tenant_id)
                 self._conn.execute(
                     "UPDATE sessions SET updated_at = ?, tool_call_count = ? WHERE tenant_id = ? AND session_id = ?",
                     (now, tc_count, tenant_id, session_id),

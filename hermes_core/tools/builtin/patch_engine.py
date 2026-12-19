@@ -31,6 +31,8 @@ from difflib import SequenceMatcher
 from enum import Enum
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
 
+from hermes_core._accel import NATIVE as _NATIVE
+
 Span = tuple[int, int]
 KeepEndings = bool | list[Optional[int]]
 
@@ -530,11 +532,15 @@ def _map_normalized_positions(
 
 def _strategy_exact(content: str, pattern: str) -> list[Span]:
     """Strategy 1: exact, non-overlapping occurrences."""
+    if _NATIVE is not None:
+        return list(_NATIVE.find_exact_spans_fast(content, pattern))
     return [m.span() for m in re.finditer(re.escape(pattern), content)]
 
 
 def _strategy_line_trimmed(content: str, pattern: str) -> list[Span]:
     """Strategy 2: strip each line before comparing."""
+    if _NATIVE is not None:
+        return list(_NATIVE.find_line_trimmed_spans_fast(content, pattern))
     return _match_transformed_lines(content, pattern, lambda ls: [line.strip() for line in ls])
 
 
@@ -552,6 +558,8 @@ def _strategy_whitespace_normalized(content: str, pattern: str) -> list[Span]:
 
 def _strategy_indentation_flexible(content: str, pattern: str) -> list[Span]:
     """Strategy 4: ignore leading indentation entirely."""
+    if _NATIVE is not None:
+        return list(_NATIVE.find_indent_flexible_spans_fast(content, pattern))
     return _match_transformed_lines(content, pattern, lambda ls: [line.lstrip() for line in ls])
 
 
@@ -565,6 +573,8 @@ def _strategy_escape_normalized(content: str, pattern: str) -> list[Span]:
 
 def _strategy_trimmed_boundary(content: str, pattern: str) -> list[Span]:
     """Strategy 6: strip whitespace on the first and last lines only."""
+    if _NATIVE is not None:
+        return list(_NATIVE.find_trimmed_boundary_spans_fast(content, pattern))
     return _match_transformed_lines(content, pattern, _strip_boundary)
 
 
