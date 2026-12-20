@@ -1,566 +1,319 @@
-# 子代理委托与终端执行后端指南
+# 子代理委托、终端与后台进程
 
-本文档深入介绍 `hermes-core` 的两大核心执行子系统：
+[文档索引](./index.md) · [配置参考](./configuration.md) · [审批与脱敏](./security-and-approval.md) · [工具与 MCP](./tools-and-mcp.md) · [单机多进程](./local-sqlite-workers.md)
 
-1. **子代理委托引擎**（`hermes_core.agent.subagents` 与 `delegate_task` 工具）：支持并发派发隔离的子 `AIAgent`、共享预算与级联中断、JSON Schema 契约校验、自定义路由以及后台进程所有权交接。
-2. **终端执行与可插拔企业沙箱**（`hermes_core.terminal_backends`）：涵盖 `TerminalBackend` 抽象契约、`LocalTerminalBackend` 跨平台隔离实现、每实例 `ProcessRegistry` 与父进程优先的进程树清理，以及完整的 **Kubernetes / MicroVM 企业沙箱插件实战教程**。
+`delegate_task` 适合把有独立输入、可验证结果的工作交给子代理。每个子代理有自己的会话和工具集合，父子共用迭代预算、会话存储和后台进程注册表。宿主需要单独决定哪些任务可以并行写入、在哪台机器上执行以及谁负责资源回收。
 
-> 相关阅读：[文档首页](index.md) · [配置参考](configuration.md) · [安全与审批](security-and-approval.md) · [工具与 MCP](tools-and-mcp.md) · [企业 Harness 指南](enterprise-harness-guide.md) · [完整桌面示例](../examples/local_office_harness.py)
+## 1. 派发任务
 
----
+### 1.1 从一次工具调用到子任务结果
 
-## 第一部分：子代理委托（`hermes_core.agent.subagents` 与 `delegate_task`）
+[delegate_task 工具](../hermes_core/tools/builtin/delegate.py) 属于 `delegation` 工具集。模型通常传入 `tasks` 数组，每项至少包含非空的 `goal`，按需附加 `context`、`role`、`toolsets`、`max_iterations` 和 `output_schema`。单任务也兼容顶层 `goal`。自定义路由字段放在 `tasks` 元素内。
 
-### 1.1 架构总览与并发执行时序
-
-父 `AIAgent` 通过内置工具 `delegate_task`（注册在 `delegation` 工具集中）调用每实例的 `DelegationRunner`。`DelegationRunner` 将单个或批量任务派发到独立的子 `AIAgent` 实例，并通过 `ThreadPoolExecutor` 与 `contextvars.copy_context()` 并发执行（受 `max_concurrent_children` 上限约束）。
-
-每个子代理拥有独立的对话历史、独立的 `ToolRegistry` 克隆、独立的终端句柄（通过 `clone_for_subagent`），但**共享**父代理的 `IterationBudget`（经由 `ScopedIterationBudget`）、受父级联动控制的 `InterruptToken` 以及同一个 `ProcessRegistry`（带严格的 `owner_task_id` 隔离）。
-
-```mermaid
-sequenceDiagram
-    participant Parent as "Parent AIAgent"
-    participant Tool as "delegate_task Tool"
-    participant Runner as "DelegationRunner"
-    participant Provider as "DelegationProvider"
-    participant Child as "Child AIAgent (1..N)"
-    participant Budget as "ScopedIterationBudget"
-    participant Token as "Linked InterruptToken"
-    participant Reg as "ProcessRegistry"
-
-    Parent->>Tool: "delegate_task(tasks=[...])"
-    Tool->>Runner: "__call__(tasks, ctx, config)"
-    Runner->>Budget: "check parent.iteration_budget.exhausted"
-    loop "For each task (ThreadPoolExecutor + copy_context)"
-        Runner->>Provider: "resolve_route(task, DelegationConfig)"
-        Provider-->>Runner: "DelegationRoute(model, toolsets, timeout, ...)"
-        Runner->>Token: "child_token = parent_token.create_child()"
-        Runner->>Parent: "emit SUBAGENT_START + clone_for_subagent(subagent_id)"
-        Runner->>Child: "child_agent.run_conversation(prompt, task_id=subagent_id)"
-        Child->>Budget: "consume() / refund() (atomic local + parent)"
-        opt "output_schema configured and 1st attempt misses"
-            Runner->>Child: "1 bounded correction retry (same history)"
-        end
-        Runner->>Reg: "handoff(persist_on_release procs -> parent_task_id)"
-        Runner->>Reg: "cleanup(task_id=subagent_id, include_persisted=not handoff_completed)"
-        Runner->>Child: "child_agent.close()"
-        Runner->>Parent: "emit SUBAGENT_END"
-    end
-    Runner-->>Tool: "{success, partial_success, results: [SubagentTaskOutcome]}"
-    Tool-->>Parent: "Aggregated JSON report"
-```
-
-### 1.2 `DelegationConfig` 配置项详解
-
-所有子代理行为均通过不可变配置 `DelegationConfig` 显式注入，不读取任何环境变量：
-
-| 字段 | 类型 | 默认值 | 校验与说明 |
-| :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `True` | 总开关。设为 `False` 时 `delegate_task` 不可用且直接拒绝派发。 |
-| `max_concurrent_children` | `int` | `3` | 单次 `delegate_task` 调用允许的最大并发子任务数（必须 `>= 1`），同时动态写入 `delegate_task` 的 `tasks.maxItems` Schema。 |
-| `max_spawn_depth` | `int` | `2` | 允许的最大嵌套派发深度（必须 `>= 0`）。设为 `0` 等同禁止派发；设为 `1` 仅允许一层叶子子代理；设为 `>= 2` 配合 `orchestrator_enabled=True` 允许编排型子代理继续派发下一层。 |
-| `child_timeout_seconds` | `float` | `300.0` | 单个子代理的硬超时时间（秒，必须 `> 0`）。超时后定时器触发 `child_token.trigger(..., hard_cancel=True)`，同时中止子代理的 LLM 调用、工具执行与上下文压缩。 |
-| `child_max_iterations` | `int` | `50` | 单个子代理的最大迭代轮数上限（必须 `>= 1`）。即使任务参数或路由请求更大值，也会被截断到 `min(requested, child_max_iterations)`。 |
-| `orchestrator_enabled` | `bool` | `False` | 是否允许子代理以 `role="orchestrator"` 身份继续向下委托。默认为 `False`，保证权限最小化。 |
-| `inherit_mcp_toolsets` | `bool` | `False` | 子代理默认**不继承** `mcp` / `mcp-*` 工具集；仅在显式设为 `True` 时才允许子代理调用父代理已连接的 MCP 工具（子代理自身永不新建 `mcp_servers` 连接）。 |
-| `child_provider` | `ProviderConfig \| None` | `None` | 为子代理指定的默认模型路由（例如父代理用推理旗舰模型，子代理统一走高性价比快速模型）；若为 `None` 则继承父代理的 `ProviderConfig`。 |
-
-```python
-from hermes_core import (
-    AgentConfig,
-    ApiMode,
-    DelegationConfig,
-    ProviderConfig,
-)
-
-config = AgentConfig(
-    provider=ProviderConfig(
-        api_mode=ApiMode.ANTHROPIC,
-        model="claude-sonnet-4-5",
-        api_key="sk-ant-...",
-    ),
-    workspace_dir="/srv/workspace/project-a",
-    delegation=DelegationConfig(
-        enabled=True,
-        max_concurrent_children=4,
-        max_spawn_depth=2,
-        child_timeout_seconds=180.0,
-        child_max_iterations=25,
-        orchestrator_enabled=True,
-        inherit_mcp_toolsets=False,
-        child_provider=ProviderConfig(
-            api_mode=ApiMode.CHAT_COMPLETIONS,
-            model="gpt-4.1-mini",
-            api_key="sk-...",
-        ),
-    ),
-)
-```
-
-### 1.3 `leaf` 与 `orchestrator` 角色及注册表级工具隔离
-
-`delegate_task` 为每个任务提供 `role` 字段，支持两种角色：
-
-- **`leaf`（默认）**：专注执行具体研究、编码或验证任务的叶子工作节点，**永远禁用** `delegate_task`、`clarify` 与 `memory`（`DELEGATE_BLOCKED_TOOLS`）。
-- **`orchestrator`**：仅在 `DelegationConfig.orchestrator_enabled=True` **且** `child_depth < max_spawn_depth` 时才真正获得嵌套派发能力；否则自动降级或被工具校验拒绝。即便成为 `orchestrator`，仍然禁止 `clarify` 与 `memory`（`ORCHESTRATOR_BLOCKED_TOOLS`）。
-
-**严格的权限交集与注册表级隔离**：
-
-1. `resolve_child_tool_surface(...)` 先按 `toolsets`（若任务或 `DelegationRoute` 指定）筛选工具，再与父代理的 `parent_agent.enabled_tool_names` 取**严格交集**，确保子代理绝不可能通过参数提权访问父代理未启用的工具。
-2. 当 `inherit_mcp_toolsets=False` 时，自动剔除所有 `toolset == "mcp"` 或前缀为 `"mcp-"` 的工具。
-3. `DelegationRunner` 会克隆父代理的 `ToolRegistry`（`parent.tool_registry.clone()`），并**直接调用 `child_registry.unregister(name)` 移除未授权工具**，从底层注册表彻底消除越权调用面。
-4. 此外，子 `AIAgent` 固定注入 `memory_store=None`、`clarify_handler=None`、`mcp_servers=()`，避免子代理污染父级长期记忆、卡在人类提问或重复拉起外部 MCP 进程。
-
-### 1.4 `output_schema` 结构化契约校验与有界重试
-
-调用 `delegate_task` 时可为单个任务传入 JSON Schema 对象 `output_schema`：
-
-1. **提示词注入**：`append_output_contract(prompt, schema)` 自动在子任务提示末尾附加严格的 JSON Schema 输出要求。
-2. **解析与校验**：子代理完成后，`validate_output(raw_summary, output_schema)` 会依次尝试直接 `json.loads`、提取最后一个 ```` ```json ... ``` ```` 代码块、或匹配最外层 `{...}` / `[...]` 区间，并使用 `jsonschema.Draft7Validator`（缺省回退内置标准库校验器）执行校验。
-3. **1 次有界自动纠正重试**：若首次输出未通过校验，且子代理尚未超时，系统会在**同一子对话上下文**内发送包含具体校验错误列表的纠正提示，执行**最多 1 次**重试，并将重试消耗的 `api_calls` 与 `usage` 累加计入 `SubagentTaskOutcome`。
-4. **绝不丢弃原始文本**：即便重试仍未满足 Schema，系统仍保留子代理的原始文本在 `SubagentTaskOutcome.summary` 中，同时标记 `schema_valid=False` 并附带 `schema_errors` 列表，让父代理自行决策或人工介入。
-
-每个子任务的返回结构为 `SubagentTaskOutcome.to_dict()`：
-
-- `task_index`、`subagent_id`、`goal`、`role`、`depth`
-- `status`：`"completed"` | `"failed"` | `"interrupted"` | `"timed_out"` | `"rejected"`
-- `summary`（始终保留最终文本）、`error`（仅失败/中断/超时/拒绝时存在）
-- `iterations_used`、`duration_ms`、`usage`
-- `schema_valid`、`parsed_output`、`schema_errors`（仅当传入 `output_schema` 时按需输出）
-- `handed_off_processes`（仅当子代理成功交接后台进程给父代理时输出）
-
-### 1.5 共享预算、级联停止扇出、终端隔离与后台进程交接
-
-- **共享预算（`ScopedIterationBudget`）**：每个子代理的预算同时受限于本地上限 `child_max_iterations` 与父代理的剩余 `IterationBudget`。每次 `consume()` / `refund()` 都在锁保护下原子同步更新子预算与父预算；若父代理预算已耗尽（`parent.iteration_budget.exhausted`），`DelegationRunner` 会直接拒绝拉起新子代理，杜绝“免费额外调用”。
-- **联动中断与停止扇出（Stop Fan-out）**：
-  - 每个子代理持有 `child_token = parent_token.create_child()`，并在运行期间注册到 `parent._active_children`。
-  - 父代理调用 `agent.interrupt(...)` 或 `agent.close()` 时，会立即向所有活跃子代理扇出 `hard_cancel=True`，同时子代理的 `context_engine` 也通过 `clone_for_agent(interrupt_token=child_token)` 绑定到子令牌，确保 `child_timeout_seconds` 超时或父级取消都能即时打断正在进行的压缩/辅助 LLM 请求与终端命令。
-- **子代理终端隔离（`clone_for_subagent`）**：
-  - 并发子代理绝不共享父代理可变的 `self.cwd` 或 shell 环境变量快照文件。
-  - `DelegationRunner` 调用 `parent.terminal_backend.clone_for_subagent(subagent_id)` 为每个子代理生成独立句柄，拥有独立的工作目录副本、独立 `hermes-snap-<task_id>-<hex>.sh` 快照路径与独立 `ForegroundTracker`。子代理退出清理时只终止自身前台命令和临时目录，绝不影响父代理或其他并发子代理。
-- **后台进程交接（`handoff`）与防孤儿清理**：
-  - 若子代理在共享的 `ProcessRegistry` 中启动了标记 `persist_on_release=True` 的长驻后台服务（如本地测试服务器），子代理正常结束前会通过 `_handoff_child_processes()` 调用 `registry.handoff(...)` 将其 `owner_task_id` 原子转移给父代理，并将进程 ID 写入 `handed_off_processes`。
-  - 随后的 `finally` 块调用 `parent.process_registry.cleanup(task_id=subagent_id, include_persisted=not handoff_completed)`：
-    - 正常完成时：清理子代理未交接的临时后台进程，保留已成功交接给父代理的进程。
-    - 子代理异常崩溃且未完成交接时：`include_persisted=True`，强制清理该子代理名下的全部后台进程，保证零孤儿进程泄漏。
-
-### 1.6 自定义 `DelegationProvider` 实现指南
-
-企业平台通常需要根据任务标签、成本分级或合规域，动态把不同子任务路由到不同模型、工具集或超时预算，并向模型暴露自定义的每任务 Schema 字段（例如 `tier` 或 `domain`）。只需继承 `DelegationProvider` 并注入到 `AIAgent`：
-
-- **必须实现**：`name` 属性与 `resolve_route(task, config) -> DelegationRoute`（遇到不合法参数时抛出 `DelegationRouteError`，错误消息会安全地返回给父模型）。
-- **可选覆写**：
-  - `extra_task_schema_params(config)`：返回合并进 `delegate_task.parameters.tasks.items.properties` 的额外 JSON Schema 字段。
-  - `description(config)`：返回追加到 `delegate_task` 工具描述中的确定性说明。
-- **重要约束**：
-  - `extra_task_schema_params` 与 `description` 对同一 `DelegationConfig` 必须是**确定性的**（保证系统提示词与工具 Schema 字节级稳定，不破坏 Prompt Cache）。
-  - 禁止覆写 `RESERVED_TASK_PARAMETERS` 中的保留字段（`goal`、`context`、`index`、`output_schema`、`images`、`group`、`role`、`toolsets`、`provider`、`model`、`base_url`、`api_key`、`api_mode`），系统会自动忽略并记录告警。
-
-```python
-from collections.abc import Mapping
-from typing import Any
-
-from hermes_core import (
-    AIAgent,
-    AgentConfig,
-    ApiMode,
-    DelegationConfig,
-    DelegationProvider,
-    ProviderConfig,
-)
-from hermes_core.runtime.protocols import DelegationRoute, DelegationRouteError
-
-
-class TieredDelegationProvider(DelegationProvider):
-    """按任务成本档位动态路由子代理模型、工具集与超时预算。"""
-
-    def __init__(self, fast_provider: ProviderConfig, deep_provider: ProviderConfig) -> None:
-        self._fast = fast_provider
-        self._deep = deep_provider
-
-    @property
-    def name(self) -> str:
-        return "tiered-enterprise-router"
-
-    def extra_task_schema_params(self, config: DelegationConfig) -> dict[str, dict[str, Any]]:
-        return {
-            "tier": {
-                "type": "string",
-                "enum": ["fast", "deep"],
-                "default": "fast",
-                "description": "选择路由档位：'fast' 用于快速检索/摘要，'deep' 用于复杂推理/代码审计。",
-            }
-        }
-
-    def description(self, config: DelegationConfig) -> str:
-        return "使用 tier='fast' 处理并行信息收集；仅对高复杂度分析任务指定 tier='deep'。"
-
-    def resolve_route(
-        self,
-        task: Mapping[str, Any],
-        config: DelegationConfig,
-    ) -> DelegationRoute:
-        tier = str(task.get("tier") or "fast").strip().lower()
-        if tier == "fast":
-            return DelegationRoute(
-                provider=self._fast,
-                toolsets=("file", "search"),
-                max_iterations=min(15, config.child_max_iterations),
-                timeout_seconds=min(90.0, config.child_timeout_seconds),
-                label="fast-worker",
-            )
-        if tier == "deep":
-            return DelegationRoute(
-                provider=self._deep,
-                reasoning_effort="high",
-                max_iterations=config.child_max_iterations,
-                timeout_seconds=config.child_timeout_seconds,
-                label="deep-analyst",
-            )
-        raise DelegationRouteError(f"不支持的 tier 值: {tier!r}（仅支持 'fast' 或 'deep'）")
-
-
-# 装配到 AIAgent
-fast_route = ProviderConfig(api_mode=ApiMode.CHAT_COMPLETIONS, model="gpt-4.1-mini", api_key="sk-...")
-deep_route = ProviderConfig(api_mode=ApiMode.ANTHROPIC, model="claude-sonnet-4-5", api_key="sk-ant-...")
-
-agent = AIAgent(
-    AgentConfig(
-        provider=deep_route,
-        workspace_dir="/srv/workspace/project-a",
-        delegation=DelegationConfig(enabled=True, max_concurrent_children=3),
-    ),
-    delegation_provider=TieredDelegationProvider(fast_route, deep_route),
-)
-```
-
----
-
-## 第二部分：终端执行与可插拔企业沙箱（`hermes_core.terminal_backends`）
-
-`hermes-core` 的终端层采用“**开箱即用的安全本地执行 + 可插拔企业沙箱工厂**”架构：核心包内置经过全面安全加固的 `LocalTerminalBackend` 和每实例 `ProcessRegistry`，同时通过 `TerminalBackend` ABC 与 `TerminalBackendFactory` 让企业宿主按需接入 Kubernetes Pod、Firecracker MicroVM、Kata Containers 或内部远程执行网关。
-
-### 2.1 `TerminalBackend` 抽象契约与 `CommandResult`
-
-所有终端后端均继承自 `hermes_core.terminal_backends.base.TerminalBackend`（结构化满足 `hermes_core.runtime.protocols.TerminalBackend` 协议）：
-
-| 成员 | 类型 / 签名 | 职责与安全契约 |
-| :--- | :--- | :--- |
-| `name` | `@property -> str` | 短名称标识（如 `"local"`、`"k8s"`、`"microvm"`）。 |
-| `is_local` | `bool = False` | 标识命令是否直接在当前宿主机 OS 执行。非本地后端应保持 `False`。 |
-| `uses_host_filesystem` | `bool = False` | 标识命令是否直接读写宿主机文件系统。 |
-| `is_ephemeral_sandbox` | `bool = False` | **关键安全标记**：仅当后端是**隔离且阅后即焚的临时沙箱**（如一次性 K8s Pod / MicroVM）时才设为 `True`。`terminal` 工具会将其作为 `is_sandboxed` 传给 `ApprovalGate`；切勿在宿主机或持久化生产主机上设为 `True`！ |
-| `cleanup_stops_processes` | `bool = True` | 后端 `cleanup()` 销毁环境时是否同时终止其内部后台进程（供 `ProcessRegistry.settle_env_closed()` 结算状态）。 |
-| `execute(...)` | `execute(command, *, cwd=None, timeout=None, env=None, interrupt_token=None, max_output_chars=None, stdin_data=None, ...) -> CommandResult` | 前台执行命令，内置 CWD 追踪、有界 40/60 截断、超时终止与 `InterruptToken` 协作取消。 |
-| `start_background(...)` | `start_background(command, *, cwd=None, env=None, use_pty=False, owner_task_id="", session_key="", notify_on_complete=False, persist_on_release=False) -> BackgroundProcessHandle` | 启动后台命令并注册到实例绑定的 `ProcessRegistry`。 |
-| `clone_for_subagent(task_id)` | `clone_for_subagent(task_id: str) -> TerminalBackend` | 为并发子代理返回独立句柄（独立 `cwd` 与环境变量快照路径，不修改父实例，且子句柄 `cleanup()` 不销毁父级共享沙箱或 `ProcessRegistry`）。 |
-| `cleanup()` | `cleanup() -> None` | 终止所有在途前台命令，释放实例独占资源（临时目录、沙箱容器/Pod、自有 `ProcessRegistry`）。支持上下文管理器 `with backend:`。 |
-| `_run_bash(...)` | `@abstractmethod _run_bash(cmd_string, *, login=False, timeout=120.0, stdin_data=None, env_override=None) -> ProcessHandle` | 子类需实现的核心执行原语，返回满足 `ProcessHandle`（`poll`、`kill`、`wait`、`stdout`、`returncode`）的对象；同步阻塞型 SDK 可用 `ThreadedProcessHandle` 快速适配。 |
-
-`CommandResult` 标准化返回结构：
-
-```python
-from hermes_core.runtime.protocols import CommandResult
-
-# 字段清单与默认值
-sample = CommandResult(
-    stdout="ok\n",
-    stderr="",
-    output="ok\n",
-    exit_code=0,
-    timed_out=False,
-    interrupted=False,
-    truncated=False,
-    duration_ms=12.4,
-    cwd="/workspace",
-)
-```
-
-### 2.2 `LocalTerminalBackend` 跨平台安全设计
-
-`LocalTerminalBackend` 支持 **Linux、macOS 与 Windows**，严格遵守零隐式环境读取与最小暴露面原则：
-
-- **跨平台执行与进程组清理**：
-  - **POSIX（Linux / macOS）**：通过 `find_bash()` 定位 `bash`，以**非登录 shell**（`bash -c`）运行，避免意外加载宿主机 dotfiles 中的敏感变量；启用 `start_new_session=True` 独立进程组，终止时执行带 PID 复用指纹校验（`get_process_start_time`）的 `SIGTERM -> 宽限等待 -> SIGKILL` 清理，并清扫通过 `setsid` 逃逸的子孙进程。
-  - **Windows**：自动适配 Git Bash / MSYS 盘符路径转换（`msys_drive_to_windows`），超过 8,000 字符的脚本自动落盘到私有临时目录执行以规避命令行截断，终止时使用 `taskkill /PID <pid> /T /F` 清理整棵进程树。
-  - **交互式后台 PTY**：支持 `use_pty=True`（POSIX 使用 `ptyprocess`，Windows 使用 `pywinpty`），内置 `PtyQueryResponder` 自动响应终端尺寸/光标查询转义序列（防止全屏 TUI 程序假死），并提供 `strip_ansi()` 清理 ECMA-48 控制码。若未安装 PTY 依赖则自动优雅降级为管道模式并记录原因。
-- **纯净最小环境变量策略（`build_minimal_env`）**：
-  - **永不复制宿主机 `os.environ`**（全库唯一获批的宿主读取仅限 `local.py` 中用于查找可执行文件的最小 `PATH` 解析），确保宿主 API Key、云凭证、虚拟环境标记（`VIRTUAL_ENV`、`PYTHONPATH` 等）绝不泄漏到子命令。
-  - **默认隔离 `HOME`**：POSIX 下默认将子进程 `HOME` 设为当前工作区 `cwd`（若 `cwd` 恰好等于真实宿主家目录，则自动回退到私有临时目录），防止命令探测宿主真实 `~/.ssh`、`~/.aws` 等目录；仅当显式配置 `TerminalConfig(allow_host_home=True)` 时才暴露宿主家目录。
-  - **敏感变量自动脱敏（`scrub_sensitive_env`）**：`build_minimal_env(..., scrub_secrets=True)` 默认过滤 `SENSITIVE_ENV_NAMES` 及编号变体（如 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`AWS_SECRET_ACCESS_KEY`、`GITHUB_TOKEN` 等），除非调用方通过 `allow_sensitive_env` 显式放行。
-  - **零密钥入参（`preserve_env_names`）**：快照恢复时通过 shell 变量间接保留显式环境变量，避免任何密钥明文出现在 `bash -c` 的进程命令行（`ps`）或快照文件中。
-- **40/60 首尾有界截断与零 `FD_SETSIZE` 限制**：
-  - `BoundedOutputCollector` 采用 **40% 头部 + 截断提示 + 60% 尾部**（`HEAD_RATIO = 0.4`）策略，严格将输出控制在 `TerminalConfig.max_output_chars`（默认 `50,000`）以内，并在进入窗口前剥离内部 CWD/PIPESTATUS 控制标记。
-  - `drain_process_streams` 在 POSIX 下使用 `selectors.DefaultSelector`（epoll/kqueue，不受 `select()` 1024 FD 上限限制），配合 `drain_stop` 事件在超时或 `InterruptToken` 触发时立即唤醒退出并干净关闭管道与 `stdin_thread`。
-
-### 2.3 每实例 `ProcessRegistry` 与父进程优先清理
-
-`ProcessRegistry` 是**严格每实例隔离且线程安全**的后台进程注册表（零进程级全局单例），遵循全局锁序 `self._lock -> session._lock` 以杜绝死锁。
-
-#### 核心 API 一览
-
-| 方法 | 说明 |
-| :--- | :--- |
-| `spawn_local(command, *, cwd=None, task_id="", owner_task_id="", env_vars=None, use_pty=False, persist_on_release=False, notify_on_complete=False, allow_host_home=False)` | 使用最小隔离环境启动本地后台进程（管道或 PTY），返回 `ProcessSession`。 |
-| `adopt_local(proc, *, command, cwd=None, task_id="", owner_task_id="", ...)` | 接管已启动的 `subprocess.Popen` 纳入统一追踪与清理。 |
-| `spawn_via_env(env, command, *, cwd=None, task_id="", owner_task_id="", env_vars=None, persist_on_release=False)` | 在非本地沙箱后端内部通过 `nohup` 封装启动后台进程，并采用增量字节偏移协议（`log_delta_command`）轮询日志与退出码。 |
-| `poll(session_id, *, acknowledge=False, caller_task_id=None, allowed_owner_ids=None)` | 查询运行状态、PID、运行时长与尾部预览。 |
-| `read_log(session_id, *, offset=None, limit=200, caller_task_id=None, allowed_owner_ids=None)` | 读取滚筒环形缓冲（默认上限 `200,000` 字符）中的指定行区间或尾部日志。 |
-| `wait(session_id, *, timeout=None, interrupt_token=None, caller_task_id=None, allowed_owner_ids=None)` | 阻塞等待进程退出、超时或 `InterruptToken` 中断。 |
-| `write_stdin` / `submit_stdin` / `close_stdin` | 向交互式进程（PTY 或管道）写入原始输入、写入并换行回车，或发送 EOF。 |
-| `kill_process(session_id, *, source="process.kill", consume_output=True, caller_task_id=None, allowed_owner_ids=None)` | 执行父进程优先的进程树终止，并运行 `_post_kill_survivors()` 验证无存活子孙进程；在 POSIX 下先通知并 join `_reader_thread` 再关闭 `proc.stdout`（避免与 `FdWaiter` 竞争）。 |
-| `transfer_ownership`（别名 `handoff`） | 原子地将运行中进程的 `owner_task_id` 从 `from_owner` 转移到 `to_owner`（用于子代理向父代理交接长驻进程）。 |
-| `list_sessions(*, task_id=None, session_key=None, caller_task_id=None, allowed_owner_ids=None)` | 列出当前注册表内符合作用域权限的运行中及近期已退出进程。 |
-| `kill_all` / `cleanup(task_id=None, *, include_persisted=True)` | 会话或子代理结束时的批量清理。 |
-
-#### 跨所有者访问隔离（`caller_task_id` / `allowed_owner_ids`）
-
-当父代理与多个子代理共享同一个 `ProcessRegistry` 时，`process_manage` 工具会自动传入 `caller_task_id=ctx.task_id`：
-
-- 无论是完整 `session_id` 还是 `>= 4` 字符的前缀模糊查询，`get()` 都仅在授权所有者集合（`{caller_task_id} | set(allowed_owner_ids)`）内匹配。
-- 越权访问其他租户、父代理或兄弟子代理的进程时，统一返回 `{"status": "not_found", ...}`，不暴露任何进程存在性信息。
-
-#### 父进程优先的进程树清理流程（`terminate_host_pid`）
-
-对于 Chromium、Electron、开发服务器、进程监管器等自管理子进程的程序，如果先杀子进程再杀父进程，父进程往往会立即拉起新子进程或留下损坏状态。因此 `ProcessRegistry` 严格保留 Hermes 的**父进程优先（Parent-First）**终止算法：
+父会话历史不会自动复制到子任务提示词。把目标、路径、约束和需要返回的证据写到 `goal` 和 `context`。共享的 `SessionStore`、`SkillSource` 及父配置仍可能提供额外信息，涉及不同权限的任务应采用独立的资源视图。
 
 ```mermaid
 flowchart TD
-    S0["Start terminate_host_pid(pid, expected_start, grace_seconds)"] --> S1{"Host PID start-time fingerprint matches?"}
-    S1 -- "No (PID recycled)" --> ABORT["Abort safely without signalling"]
-    S1 -- "Yes" --> S2["Snapshot recursive descendants via psutil before signalling"]
-    S2 --> S3["Send SIGTERM to parent PID alone"]
-    S3 --> S4["Wait up to grace_seconds for parent orderly shutdown"]
-    S4 --> S5["Filter surviving snapshotted descendants"]
-    S5 --> S6["Send SIGTERM to surviving descendants"]
-    S6 --> S7["Wait up to grace_seconds across parent and descendants"]
-    S7 --> S8["If parent still alive, re-snapshot late-spawned children"]
-    S8 --> S9["Escalate all remaining survivors to SIGKILL"]
-    S9 --> S10["Verify zero live survivors via _post_kill_survivors()"]
+    P["父 Agent 发起 delegate_task"] --> V["检查批大小、深度与预算"]
+    V --> R["按任务解析 DelegationRoute"]
+    R --> T["裁剪工具、建立子会话和中断令牌"]
+    T --> S["父回合发出 SUBAGENT_START"]
+    S --> C["子 Agent 执行回合"]
+    C --> J{"需要校正且预算充足？"}
+    J -->|是| K["同一子会话最多再请求一次"]
+    J -->|否| H["尝试交接待保留的后台进程"]
+    K --> H
+    H --> E["清理资源并发出 SUBAGENT_END"]
+    E --> F["按 task_index 汇总 results"]
 ```
 
-### 2.4 企业沙箱插件实战教程：接入 Kubernetes / MicroVM 后端
+[DelegationRunner](../hermes_core/agent/subagents.py) 在单任务时直接执行。多任务通过 `ThreadPoolExecutor` 并发运行，每项复制当前 `contextvars`。批量结果按输入顺序排列。父回合发出的子任务开始和结束事件包含 `subagent_id`、`task_index` 和父级 `turn_id`。路由阶段已被拒绝的任务可能没有开始事件，最终状态以 `results` 为准。
 
-`hermes-core` 的 `TerminalBackendFactory` 采用**每实例注册**设计（无全局可变注册表）。内置仅包含 `"local"`；当 `TerminalConfig(backend="k8s")` 等自定义后端名未注册时，`create_terminal_backend` 会抛出清晰的 `ValueError`，指引宿主通过 `factory.register(...)` 注册实现。
+### 1.2 委托配置
 
-以下完整示例演示如何编写一个基于 `kubectl exec`（同理可替换为 Firecracker / Kata / 内部 RPC SDK）的临时沙箱 `TerminalBackend`，读取 `TerminalConfig.backend_options`，启用 `is_ephemeral_sandbox=True`，并安全地与 `AIAgent` 和 `execute_code` 协同工作：
+| `DelegationConfig` 字段 | 默认值 | 实际约束 |
+| --- | --- | --- |
+| `enabled` | `True` | 关闭后，Agent 不提供可用的委托处理器 |
+| `max_concurrent_children` | `3` | 每次调用的批大小上限。超限直接拒绝，宿主可拆分任务。工具 Schema 同步设置 `tasks.maxItems` |
+| `max_spawn_depth` | `2` | 根代理深度为 0。设为 0 可禁止委托，设为 1 只允许第一层 |
+| `child_timeout_seconds` | `300.0` | 每项默认计时秒数。定时器触发子令牌硬取消，执行结束时间取决于处理器响应取消的能力 |
+| `child_max_iterations` | `50` | 限制子任务局部预算。任务或路由指定的更小上限也生效 |
+| `orchestrator_enabled` | `False` | 允许请求能继续委托的编排角色。嵌套还受深度、工具集合和共享预算限制 |
+| `inherit_mcp_toolsets` | `False` | 默认去掉 `mcp` 和 `mcp-*` 工具。开启后仅能复用符合范围的已注册工具，不启动新的 MCP 连接 |
+| `child_provider` | `None` | 默认使用父模型配置。可以指定子模型，也可以让路由器按任务选择 |
+
+`max_concurrent_children` 约束单次委托。多个根 Agent、不同层级和不同进程可能同时产生更多任务。平台总并发与费用限额由宿主另行控制。
+
+### 1.3 角色与资源共享
+
+- `leaf` 是默认角色，移除 `delegate_task`、`clarify` 和 `memory`。子代理没有用户澄清处理器，也不注入父级长期记忆。
+- 请求 `role="orchestrator"` 时，工具入口先检查 `orchestrator_enabled`。若未开启则拒绝该请求。已开启但子任务达到深度上限时，执行角色降为 `leaf`。允许继续委托的子代理同样移除 `clarify` 和 `memory`。
+- 路由给出非空 `toolsets` 时优先使用路由集合，否则读取任务中的工具集。非空请求与父级已启用工具取交集，再移除不允许继承的项。**省略工具集或给空列表时，会沿用父级允许的范围再裁剪。** 若要限制能力，应在父级注册表和路由中明确选取工具。
+- 子级克隆 `ToolRegistry` 与 `HookRegistry`，注册项会裁剪，处理器对象仍可能共享。与父配置相同的路由还可能复用父模型客户端。注入的对象需支持并发访问。
+- 子会话 ID 采用 `父会话ID:子任务ID` 的形式，`parent_session_id` 指向父会话。共享的技能库、文件目录和外部系统不会自动复制。内置写入工具的事务锁在注册表及其克隆之间共享，外部写入与独立进程仍由宿主协调。
+- 内置压缩器按子模型的协议和窗口运行，并使用子会话自己的辅助客户端。任务退出时释放自建客户端，借用的父级资源归原所有者管理。
+
+### 1.4 预算、中断与结构化输出
+
+`ScopedIterationBudget` 的剩余额度取子任务局部余额与父级余额中的较小值。每次消费或退还同时更新两侧计数。父预算已耗尽时拒绝新任务。迭代预算计量模型循环的进度，费用核对还要参考实际 `usage`、重试、辅助调用和子任务记录。
+
+`agent.interrupt(reason, hard_cancel=True)` 会把取消信号传递给当前回合及活动子任务。`close()` 和 `aclose()` 在回合运行中关闭接收入口并触发取消，由活动回合退出时释放资源。宿主在移交工作区或关闭外部客户端前应确认正在运行的请求已经结束。
+
+传入非空 `output_schema` 后，SDK 在子任务提示词末尾加入 JSON 输出约束。`validate_output` 按顺序尝试完整 JSON、由后向前的围栏代码块、最外层对象或数组。正常路径使用 `jsonschema.Draft7Validator`，导入或验证器异常时回退到支持部分规则的标准库实现。宿主宜先校验自己提供的 Schema。
+
+| 结果 | 如何处理 |
+| --- | --- |
+| 首次即符合 | `schema_valid=True`。读取 `parsed_output`，JSON 的 `null` 可能对应字段缺省 |
+| 首次不符且预算充足 | 在同一子会话中带上校验错误，最多再调用一次。用量和调用次数计入子结果 |
+| 校正成功 | `correction_status="corrected"` 并返回有效结果 |
+| 校正请求完成，格式仍不符 | 可出现 `status="completed"`、`schema_valid=False` 和 `correction_status="invalid"`。查看 `schema_errors`，`summary` 优先保留最后一段非空文本 |
+| 无可用预算 | `status="failed"`，`correction_status="budget_exhausted"`。跳过校正并保留首答 |
+| 校正请求失败 | `error` 保留原因，`correction_status` 标明失败类型。超时与中断按执行状态另行报告 |
+
+汇总对象的 `success` 和 `partial_success` 依据各子任务的运行状态计算。消费结构化结果时同时检查 `status` 与 `schema_valid`。`results` 各项包含 `task_index`、`subagent_id`、`goal`、`role`、`depth`、`summary`、`iterations_used` 和 `duration_ms`。根据执行情况还会附上 `usage`、`error`、`handed_off_processes` 等字段。状态可取 `completed`、`failed`、`interrupted`、`timed_out`、`rejected`。
+
+下面直接用本地模型替身驱动 `DelegationRunner`，让首答格式错误、第二次校正成功。示例没有外部请求。
 
 ```python
-from __future__ import annotations
+from hermes_core import AIAgent, AgentConfig, DelegationConfig, LLMClient, LLMResponse, ProviderConfig, ToolRegistry
+from hermes_core.agent.subagents import DelegationRunner
 
-import contextlib
-import subprocess
-from collections.abc import Mapping
-from typing import Any
 
-from hermes_core import (
-    AIAgent,
-    AgentConfig,
-    ApiMode,
-    ApprovalConfig,
-    ProcessRegistry,
-    ProviderConfig,
-    TerminalBackendFactory,
-    TerminalConfig,
-    create_terminal_backend,
+class ScriptedClient(LLMClient):
+    model = "fixture"
+    api_mode = "chat_completions"
+    provider_name = "offline"
+
+    def __init__(self):
+        self.answers = iter(["请校正格式", '{"count": 2}'])
+
+    def complete(self, messages, **options):
+        return LLMResponse(content=next(self.answers), finish_reason="stop")
+
+
+config = AgentConfig(
+    provider=ProviderConfig(model="fixture", max_retries=0),
+    max_iterations=3,
+    delegation=DelegationConfig(child_max_iterations=2),
 )
-from hermes_core.terminal_backends.base import (
-    ProcessHandle,
-    TerminalBackend,
-    popen_bash,
-    prepend_exports,
-)
-
-
-class KubernetesPodTerminalBackend(TerminalBackend):
-    """基于 Kubernetes Pod 的临时隔离沙箱终端后端示例。"""
-
-    # 非本地宿主机、不暴露宿主机文件系统、属于一次性隔离沙箱
-    is_local: bool = False
-    uses_host_filesystem: bool = False
-    is_ephemeral_sandbox: bool = True
-
-    def __init__(
-        self,
-        config: TerminalConfig,
-        *,
-        cwd: str | None = None,
-        task_id: str | None = None,
-        process_registry: ProcessRegistry | None = None,
-        _owns_pod: bool = True,
-    ) -> None:
-        opts = config.backend_options
-        self._namespace = str(opts.get("namespace") or "agent-sandboxes")
-        self._pod_name = str(opts.get("pod_name") or "").strip()
-        if not self._pod_name:
-            raise ValueError("TerminalConfig.backend_options 必须提供非空的 'pod_name'")
-        self._container = str(opts.get("container") or "runner")
-        self._kubeconfig = opts.get("kubeconfig")
-        self._kubectl = str(opts.get("kubectl_bin") or "kubectl")
-        self._task_id = task_id or ""
-        self._owns_pod = _owns_pod
-        self._owns_registry = process_registry is None
-
-        super().__init__(
-            cwd=cwd or "/workspace",
-            timeout=config.timeout_seconds,
-            max_output_chars=config.max_output_chars,
-            env=config.env,
-            persist_env=True,
-            process_registry=process_registry,
-        )
-
-    @property
-    def name(self) -> str:
-        return "k8s"
-
-    def _base_kubectl_argv(self) -> list[str]:
-        argv = [self._kubectl, "-n", self._namespace]
-        if self._kubeconfig:
-            argv.extend(["--kubeconfig", str(self._kubeconfig)])
-        return argv
-
-    def _run_bash(
-        self,
-        cmd_string: str,
-        *,
-        login: bool = False,
-        timeout: float = 120.0,
-        stdin_data: str | None = None,
-        env_override: Mapping[str, str] | None = None,
-    ) -> ProcessHandle:
-        combined_env = {**self.env, **(dict(env_override) if env_override else {})}
-        script = prepend_exports(cmd_string, combined_env) if combined_env else cmd_string
-        argv = [
-            *self._base_kubectl_argv(),
-            "exec",
-            *(["-i"] if stdin_data is not None else []),
-            self._pod_name,
-            "-c",
-            self._container,
-            "--",
-            "bash",
-            *(["-l"] if login else []),
-            "-c",
-            script,
-        ]
-        return popen_bash(argv, stdin_data=stdin_data)
-
-    def clone_for_subagent(self, task_id: str) -> KubernetesPodTerminalBackend:
-        """为并发子代理克隆独立工作目录与快照路径，共享同一 Pod 但不拥有其生命周期。"""
-        with self._state_lock:
-            parent_cwd = self.cwd
-        clone = KubernetesPodTerminalBackend(
-            TerminalConfig(
-                backend="k8s",
-                env=dict(self.env),
-                timeout_seconds=self.timeout,
-                max_output_chars=self.max_output_chars,
-                backend_options={
-                    "namespace": self._namespace,
-                    "pod_name": self._pod_name,
-                    "container": self._container,
-                    "kubeconfig": self._kubeconfig,
-                    "kubectl_bin": self._kubectl,
-                },
-            ),
-            cwd=parent_cwd,
-            task_id=task_id,
-            process_registry=self._process_registry,
-            _owns_pod=False,
-        )
-        clone._owns_registry = False
-        clone._apply_session_id(self._make_clone_session_id(task_id))
-        return clone
-
-    def cleanup(self) -> None:
-        self._foreground.kill_all(self._kill_process, self._force_kill_process, close=True)
-        if not self._owns_pod:
-            return
-        if self._process_registry is not None:
-            self._process_registry.settle_env_closed(self)
-            if self._owns_registry:
-                self._process_registry.cleanup()
-        # 销毁一次性沙箱 Pod（实际生产环境可改用 Kubernetes Python Client 异步回收）
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [*self._base_kubectl_argv(), "delete", "pod", self._pod_name, "--ignore-not-found=true"],
-                capture_output=True,
-                timeout=15.0,
-                check=False,
-            )
-
-
-# 1. 注册到每实例 TerminalBackendFactory
-factory = TerminalBackendFactory()
-factory.register(
-    "k8s",
-    lambda cfg, reg, *, cwd=None, task_id=None, **kw: KubernetesPodTerminalBackend(
-        cfg,
-        cwd=cwd,
-        task_id=task_id,
-        process_registry=reg,
-    ),
-)
-
-# 2. 通过 TerminalConfig.backend_options 注入沙箱参数并构造实例
-term_cfg = TerminalConfig(
-    backend="k8s",
-    timeout_seconds=60.0,
-    allow_host_code_execution=False,  # 默认即为 False：禁止非本地沙箱绕过并在宿主机运行 execute_code
-    backend_options={
-        "namespace": "tenant-acme-sandboxes",
-        "pod_name": "hermes-sandbox-sess-001",
-        "container": "runner",
-    },
-)
-registry = ProcessRegistry(daemon_term_grace_seconds=3.0)
-k8s_backend = create_terminal_backend(
-    term_cfg,
-    process_registry=registry,
-    cwd="/workspace",
-    task_id="sess-001",
-    factory=factory,
-)
-
-# 3. 注入到 AIAgent
-agent = AIAgent(
-    AgentConfig(
-        provider=ProviderConfig(
-            api_mode=ApiMode.CHAT_COMPLETIONS,
-            model="gpt-4.1",
-            api_key="sk-...",
-        ),
-        workspace_dir="/workspace",
-        terminal=term_cfg,
-        approval=ApprovalConfig(mode="ask"),
-    ),
-    terminal_backend=k8s_backend,
-    process_registry=registry,
-)
+schema = {
+    "type": "object",
+    "required": ["count"],
+    "properties": {"count": {"type": "integer"}},
+}
+with AIAgent(config, llm_client=ScriptedClient(), tool_registry=ToolRegistry()) as parent:
+    batch = DelegationRunner(parent)([{"goal": "返回条目数量", "output_schema": schema}])
+    item = batch["results"][0]
+    assert item["status"] == "completed" and item["schema_valid"]
+    assert item["correction_status"] == "corrected"
+    assert item["parsed_output"]["count"] == 2
+    assert parent.iteration_budget.used == 2
 ```
 
-#### 安全注意事项：`execute_code` 与 `allow_host_code_execution`
+### 1.5 自定义路由
 
-内置的 `execute_code` 工具会在当前宿主进程所在机器拉起独立 Python 子进程并通过本地 UDS/TCP RPC 桥接有限工具。为了防止启用远程/容器沙箱后出现“**沙箱逃逸回宿主机**”的安全漏洞：
+实现 `DelegationProvider.name` 和 `resolve_route(task, config)`。无法接受任务时抛出 `DelegationRouteError`，错误信息会反馈给父模型。路由可覆盖 `provider`、`model`、`reasoning_effort`、`toolsets`、`max_iterations`、`timeout_seconds`。需要严格限制时由路由器主动裁剪超时时间。返回 `label` 或 `metadata` 不会自动改变权限。
 
-- 当检测到活跃的 `terminal_backend` 为非本地后端（`is_local is False` 或 `backend != "local"`）时，`execute_code` **默认拒绝执行**，并返回明确错误提示。
-- 仅当业务架构确认宿主机本身已处于强隔离沙箱（例如整个 `AIAgent` 进程运行在独立 MicroVM/Pod 内部）时，才显式设置 `TerminalConfig(allow_host_code_execution=True)` 放行。
+`extra_task_schema_params` 和 `description` 可以扩展任务参数与说明。相同配置应生成相同描述。SDK 会忽略与 [RESERVED_TASK_PARAMETERS](../hermes_core/runtime/protocols.py) 冲突的参数。建议只让模型填写受限的业务枚举，由宿主解析为预先批准的路由。
 
----
+```python
+from hermes_core import AIAgent, AgentConfig, DelegationConfig, DelegationProvider, ProviderConfig
+from hermes_core.runtime import DelegationRoute, DelegationRouteError
 
-## 第三部分：本地桌面办公 Harness 完整示例
 
-仓库提供了可直接离线运行的完整桌面端参考实现：[examples/local_office_harness.py](../examples/local_office_harness.py)。该示例无需任何 API Key 或外网连接，即可完整演练：
+class ReportRouter(DelegationProvider):
+    name = "reports"
 
-1. 工作区隔离的 `LocalTerminalBackend`（`allow_host_home=False`）+ 每实例 `ProcessRegistry`；
-2. WAL + FTS5 全文检索的 `SQLiteSessionStore` 与本地可写 `DirectorySkillSource`；
-3. `ApprovalConfig(mode="smart")` 搭配 `auxiliary_providers={"smart_approval": ...}`（自动审批安全缓存清理，高风险删除自动升级到人类 `approval_handler`）；
-4. 会话中热更新 `agent.reconfigure(...)`（在线切换主模型与审批模式 `smart -> ask`，同时保持对话历史连续与系统提示词字节级稳定以保护 Prompt Cache）；
-5. 退出 `with AIAgent(...)` 时自动触发 `SkillCurator`（`min_tool_calls=1`）经 `curator_review_handler` 审核后将沉淀技能原子写入 `SKILL.md` 并由 `DirectorySkillSource` 重新加载验证。
+    def extra_task_schema_params(self, config):
+        return {"tier": {"type": "string", "enum": ["brief", "full"]}}
 
-运行方式：
+    def description(self, config):
+        return "在 tasks 元素中用 tier 指定简报或完整报告。"
+
+    def resolve_route(self, task, config):
+        tier = task.get("tier", "brief")
+        if tier not in {"brief", "full"}:
+            raise DelegationRouteError("不支持的报告类型")
+        brief = tier == "brief"
+        return DelegationRoute(
+            model="summary-model" if brief else "analysis-model",
+            toolsets=("todo",),
+            max_iterations=min(8 if brief else 20, config.child_max_iterations),
+            timeout_seconds=min(90.0, config.child_timeout_seconds),
+        )
+
+
+router = ReportRouter()
+policy = DelegationConfig(max_concurrent_children=2)
+config = AgentConfig(
+    provider=ProviderConfig(model="primary"),
+    enabled_toolsets=("todo", "delegation"),
+    delegation=policy,
+)
+with AIAgent(config, delegation_provider=router) as agent:
+    assert "delegate_task" in agent.enabled_tool_names
+    assert router.resolve_route({"tier": "brief"}, policy).max_iterations == 8
+```
+
+## 2. 终端执行
+
+### 2.1 选择执行位置
+
+| 操作 | 执行位置与边界 |
+| --- | --- |
+| `terminal` | 当前终端后端。SDK 只内置 `local`，自定义后端通过工厂创建并注入 |
+| `process_manage` | 查询或操作本进程内的 `ProcessRegistry`。远程执行还需要后端正确实现远端进程管理 |
+| `read_file`、`write_file`、`patch`、`search_files` | 访问运行 SDK 的主机文件系统，使用显式工作区根目录做路径限制 |
+| `execute_code` | 在 SDK 所在机器启动 Python 子进程。检测到非本地终端时默认拒绝。`allow_host_code_execution=True` 会允许进入宿主执行审批流程 |
+
+仅替换终端不会将文件工具、技能目录或 Python 子进程迁入远端。云端应用可移除不需要的本地工具，并为远程文件访问注册对应的业务工具。`TerminalBackend.execute` 是低层执行接口，直接调用时由宿主完成授权。使用内置 `terminal` 工具时会经过 [ApprovalGate](./security-and-approval.md)。
+
+### 2.2 本地前台命令
+
+`TerminalConfig` 默认后端为 `local`，`timeout_seconds=120.0`，`max_output_chars=50000`，`daemon_term_grace_seconds=5.0`，`allow_host_home=False`，`allow_host_code_execution=False`。`env` 和 `backend_options` 默认空字典。通过 `terminal` 工具显式传入的前台 `timeout` 上限为 1800 秒。
+
+```python
+from tempfile import TemporaryDirectory
+from hermes_core import LocalTerminalBackend, TerminalConfig
+
+with TemporaryDirectory() as workspace:
+    config = TerminalConfig(env={"REPORT_FORMAT": "csv"}, timeout_seconds=5)
+    with LocalTerminalBackend(config, cwd=workspace) as terminal:
+        result = terminal.execute('printf "%s" "$REPORT_FORMAT"')
+        assert result.exit_code == 0 and result.output.strip() == "csv"
+        assert not result.timed_out and not result.interrupted
+```
+
+`CommandResult` 提供 `stdout`、`stderr`、`output`、`exit_code`、`timed_out`、`interrupted`、`truncated`、`duration_ms` 与 `cwd`。调用方应同时检查退出码、超时、中断和截断标志，避免把部分输出当作完整结果。
+
+- 本地前台命令通过非登录 Bash 执行。后端可跟踪工作目录及导出的环境变量，默认启用环境快照。`clone_for_subagent` 创建独立的目录状态和快照路径，物理目录仍可能共享。
+- `build_minimal_env` 构造子进程基础环境。POSIX 默认将 `HOME` 指向工作目录，在缺少工作目录或其指向宿主家目录时使用临时目录。随后合并宿主注入的环境变量与单次覆盖，按键名筛除已知敏感项。执行器查找可执行程序会读取 `PATH`。这些设置不会限制 OS 账户的实际权限。
+- 本地前后台命令均合并 `TerminalConfig.env` 和单次 `env`，同名变量以单次覆盖为准。后台进程单独启动，不依赖前台 Shell 上一次的导出状态。
+- `BoundedOutputCollector` 按约 40% 头部与 60% 尾部保留文本。POSIX 下通过选择器排空管道。Windows 路径支持 Git Bash / MSYS 盘符转换和长命令暂存。
+
+### 2.3 后台进程的所有权
+
+`terminal(background=True)` 返回的 `session_id` 指向后台进程。模型通过 `process_manage` 调用 `list`、`poll`、`log`、`wait`、`write`、`submit`、`close`、`handoff` 或 `kill`。其中 `close` 关闭标准输入，结束进程使用 `kill`。
+
+下例在临时目录中启动一个本地短任务，按所有者等到结束。`ProcessRegistry` 负责退出时清理残留任务。
+
+```python
+from tempfile import TemporaryDirectory
+from hermes_core import ProcessRegistry
+
+with TemporaryDirectory() as workspace, ProcessRegistry() as registry:
+    job = registry.spawn_local(
+        "printf ready",
+        cwd=workspace,
+        task_id="report",
+        owner_task_id="report",
+        session_key="chat-01",
+    )
+    assert registry.get(job.id, caller_task_id="other") is None
+    result = registry.wait(job.id, caller_task_id="report", timeout=5)
+    assert result["status"] == "exited" and result["output"].strip() == "ready"
+```
+
+| API | 操作要点 |
+| --- | --- |
+| `spawn_local` / `adopt_local` | 启动本地进程或接管已有 `Popen`。普通后台管道的输入默认关闭，交互任务可使用 `use_pty=True`。工具参数名为 `pty`，不可用时检查 `pty_fallback` |
+| `spawn_via_env` | 通过远程后端的 `execute` 启动 Bash 后台包装命令，并轮询日志、PID 和退出码。后端需要匹配的 Shell 与临时目录能力 |
+| `get` / `poll` / `list_sessions` | 按完整进程 ID 查询，也支持 `proc_` 后至少 4 字符的唯一前缀。查询时传 `caller_task_id`，可用 `allowed_owner_ids` 扩充授权集合。两者均未传入时不做所有者过滤 |
+| `read_log` / `wait` | 默认读取末尾 200 行。默认输出缓冲 200,000 字符，等待上限默认 180 秒。等待超时或中断时进程可能仍在运行 |
+| `write_stdin` / `submit_stdin` / `close_stdin` | 分别写入文本、提交一行、结束输入。需底层进程具备交互通道 |
+| `transfer_ownership` / `handoff` | 校验 `from_owner`，转交给 `to_owner`，可同步设置任务和会话标识。适用于运行中的任务 |
+| `kill_process` / `kill_all` / `cleanup` | 结束指定进程、批量结束或进行生命周期清理。`cleanup(task_id=None, include_persisted=True)` 默认包含标记为保留的进程 |
+
+`ProcessRegistry` 默认 `max_processes=64`、`finished_ttl_seconds=1800`。近期完成记录会按容量及时间清理。需要长期审计的任务要把最终状态和必要日志交给宿主存储。
+
+子任务结束时，运行器尝试把仍在运行且标记 `persist_on_release=True` 的进程交接给父任务，并在 `handed_off_processes` 中报告已交接的 ID。清理按子任务所有者过滤。若在完成交接前发生异常，清理也会包含标记保留的进程。交接不会把进程表写入 SQLite，另一 Worker 不能凭对话 ID 直接控制这些进程。
+
+### 2.4 进程树回收
+
+本地后台清理使用 [terminate_host_pid](../hermes_core/terminal_backends/process_registry.py)。在 POSIX 上，能核对启动时间时先排除 PID 复用。随后通过 `psutil` 获取后代快照，先通知父进程退出，等待宽限期，再向尚存的后代发送终止信号。仍未退出时再检查后代并强制终止。Windows 使用 `taskkill` 并有备用终止路径。前台命令由后端维护的 `ForegroundTracker` 和平台进程组逻辑负责。
+
+权限不足、连接中断或自定义进程实现可能影响回收。宿主应核对 `kill_process` 的结果和后端状态。给 Agent 外部注入的后端和进程表由宿主关闭。先等在途命令退出，再按资源依赖顺序清理。
+
+## 3. 接入自定义终端
+
+`hermes_core.TerminalBackend` 是结构协议。希望沿用内置命令封装和进程处理时，从 `hermes_core.terminal_backends` 导入同名抽象基类。子类需要实现 `name`、`_run_bash` 和 `cleanup`。如果直接覆盖 `execute`，也要实现抽象方法。基类的 `clone_for_subagent` 默认返回当前对象，包含可变工作目录、会话或连接状态的后端应自行克隆。
+
+下例使用只返回固定结果的离线后端，演示工厂注册与所有权。它不会启动容器或执行真实命令。
+
+```python
+from hermes_core import (
+    AIAgent, AgentConfig, CommandResult, ProcessRegistry, ProviderConfig,
+    TerminalBackendFactory, TerminalConfig, create_terminal_backend,
+)
+from hermes_core.terminal_backends import TerminalBackend
+
+
+class DemoBackend(TerminalBackend):
+    name = "demo"
+    is_local = False
+    uses_host_filesystem = False
+    is_ephemeral_sandbox = False
+
+    def __init__(self, config, registry, *, cwd=None, task_id=None):
+        super().__init__(
+            cwd=cwd or "/workspace", timeout=config.timeout_seconds,
+            max_output_chars=config.max_output_chars, env=config.env,
+            process_registry=registry, persist_env=False,
+        )
+        self.config = config
+        self.registry = registry
+        self.target = config.backend_options["target"]
+        self.closed = False
+
+    def execute(self, command, **kwargs):
+        if self.closed:
+            raise RuntimeError("后端已关闭")
+        if command != "status":
+            raise ValueError("示例仅支持 status")
+        return CommandResult(output=self.target, cwd=self.cwd)
+
+    def _run_bash(self, cmd_string, **kwargs):
+        raise NotImplementedError("示例不提供 Shell")
+
+    def start_background(self, command, **kwargs):
+        raise NotImplementedError("示例不支持后台任务")
+
+    def clone_for_subagent(self, task_id):
+        return DemoBackend(self.config, self.registry, cwd=self.cwd, task_id=task_id)
+
+    def cleanup(self):
+        self.closed = True
+
+
+factory = TerminalBackendFactory()
+factory.register("demo", DemoBackend)
+cfg = TerminalConfig(backend="demo", backend_options={"target": "test-runner"})
+with ProcessRegistry() as registry, create_terminal_backend(
+    cfg, registry, factory=factory, task_id="job-1"
+) as backend:
+    config = AgentConfig(provider=ProviderConfig(model="offline"), terminal=cfg, enabled_toolsets=("terminal",))
+    with AIAgent(config, terminal_backend=backend, process_registry=registry) as agent:
+        assert agent.terminal_backend.execute("status").output == "test-runner"
+    assert not backend.closed
+assert backend.closed
+```
+
+`TerminalBackendFactory.register` 只作用于当前工厂。`factory.create` 和 `create_terminal_backend(..., factory=factory)` 将配置、进程表及可接受的 `cwd`、`task_id` 传给构造器。`custom_backends` 可提供单次覆盖。自行创建并通过 `terminal_backend=...` 注入实例，避免让 Agent 在默认工厂中查找未注册名称。
+
+接入 Kubernetes、MicroVM 或内部执行服务时，宿主实现以下行为并在目标环境验收。
+
+1. 依据已认证的租户与任务身份分配执行目标，限制网络、挂载卷、凭据、CPU、内存和磁盘用量。
+2. `is_local` 表示是否在宿主执行，`uses_host_filesystem` 描述文件系统关系。只有确定环境已隔离且可销毁才设置 `is_ephemeral_sandbox=True`，这个标志会参与命令审批判定。
+3. 传递工作目录、环境与超时，转发中断并核对远端任务退出。直接覆盖 `execute` 时自行实现输出上限和错误映射。使用 `_run_bash` 时返回满足 `ProcessHandle` 的对象，提供 `poll`、`kill`、`wait`、`stdout` 和 `returncode`。
+4. 区分资源拥有者和借用者。子代理只释放自己的句柄，实际执行环境由拥有者回收。远程服务异常时由宿主补偿清理，进程失联后先确认旧工作已经停止。
+
+## 4. 离线验收
+
+- [本地办公示例](../examples/local_office_harness.py) 使用本地终端、临时工作区、SQLite、审批回调和技能蒸馏。
+- [云端多租户示例](../examples/cloud_multitenant_harness.py) 使用模拟 Kubernetes 后端，展示租户存储、工具注册和审计流程。需要另行验证真实集群接入。
+- [生命周期回归](../tests/test_lifecycle_regressions.py) 覆盖委托事件、子模型窗口与校正预算。[终端回归](../tests/test_terminal.py) 和 [工具回归](../tests/test_tool_regressions.py) 覆盖所有者、进程树回收、本地环境变量及文件写入。
 
 ```bash
-uv run python examples/local_office_harness.py
+uv run --frozen python examples/local_office_harness.py
+uv run --frozen python examples/cloud_multitenant_harness.py
 ```

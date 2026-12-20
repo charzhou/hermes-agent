@@ -1,427 +1,372 @@
-# 持久化、技能库与会话后自动蒸馏（Persistence, Skills & SkillCurator）
+# 会话持久化、长期记忆与技能蒸馏
 
-`hermes-core` 将会话记录、跨会话记忆与可复用技能完全抽象为纯依赖注入协议（`SessionStore`、`MemoryStore`、`SkillSource`），并内置零配置开箱即用的内存实现、生产级 SQLite WAL + FTS5 实现、防符号链接逃逸的目录技能源，以及会话后自动技能蒸馏引擎 `SkillCurator`。
+[文档索引](./index.md) · [单机多进程](./local-sqlite-workers.md) · [配置与热更新](./configuration.md) · [工具与 MCP](./tools-and-mcp.md) · [宿主集成](./enterprise-harness-guide.md)
 
-> 导航：[文档索引](./index.md) · [架构设计](./architecture.md) · [配置与热更新](./configuration.md) · [安全与审批](./security-and-approval.md) · [企业 Harness 实战](./enterprise-harness-guide.md) · [API 参考](./api-reference.md)
+**先确定哪类数据需要在重启后保留。** 根 `AIAgent` 默认使用三份独立的内存存储。给会话接上 SQLite 后，长期记忆与技能仍需要单独选择存储。宿主负责租户身份、跨进程排队、备份和数据保留策略。
 
----
+| 注入参数 | 默认实现 | 持久化选择 | 生命周期 |
+| --- | --- | --- | --- |
+| `session_store` | `InMemorySessionStore` | `SQLiteSessionStore` 或自定义 `SessionStore` | 按会话读取消息、系统提示词、元数据与用量 |
+| `memory_store` | `InMemoryMemoryStore` | 自定义 `MemoryStore` | 在使用同一存储的会话间复用偏好和项目事实 |
+| `skill_source` | `InMemorySkillSource` | `DirectorySkillSource` 或自定义 `SkillSource` | 按名称加载技能手册和支持文件，写入取决于后端能力 |
 
-## 1. 会话持久化（`SessionStore`）
+## 1. 保存并恢复会话
 
-### 1.1 数据模型与抽象协议
+### 1.1 离线验证租户、历史与用量
 
-所有存储数据模型定义在 `hermes_core.runtime.protocols`（并由 `hermes_core.persistence` 统一重导出）：
-
-| 数据模型 | 核心字段 | 说明 |
-| :--- | :--- | :--- |
-| `SessionRecord` | `session_id`、`tenant_id=""`、`messages`、`system_prompt`、`model`、`parent_session_id`、`title`、`created_at`、`updated_at`、`metadata`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`reasoning_tokens`、`tool_call_count` | 完整会话快照与 Token 计费统计 |
-| `MessageRecord` | `role`、`content`、`tool_call_id`、`tool_calls`、`tool_name`、`reasoning`、`reasoning_details`、`finish_reason`、`token_count`、`timestamp`、`metadata`、`id` | 规范消息结构，提供 `to_api_message()` / `from_api_message()` |
-| `SearchHit` | `session_id`、`message_index`、`role`、`snippet`、`score`、`timestamp`、`session_title`、`metadata` | 跨会话全文检索命中条目（供 `session_search` 工具与业务搜索使用） |
-
-`SessionStore` 抽象基类要求实现以下核心接口（并提供 `create`/`get`/`save` 便捷别名）：
-- `create_session(session_id=None, *, model=None, system_prompt=None, parent_session_id=None, title=None, metadata=None) -> SessionRecord`
-- `get_session(session_id) -> SessionRecord | None`
-- `save_session(record) -> None`
-- `append_message(session_id, message) -> None`
-- `update_messages(session_id, messages) -> None`（压缩或消息修复后全量同步）
-- `list_sessions(*, limit=50, offset=0, parent_session_id=None) -> list[SessionRecord]`
-- `delete_session(session_id) -> bool`
-- `search_messages(query, *, limit=20, session_id=None, roles=None) -> list[SearchHit]`
-- `close() -> None`
-
----
-
-### 1.2 `SQLiteSessionStore` 深度剖析
-
-`SQLiteSessionStore(db_path, *, busy_timeout_ms=5000)` 仅在调用方显式实例化时才初始化数据库文件，绝不触碰任何默认目录。其生产特性包括：
-
-1. **WAL 并发与线程安全**：
-   - 文件数据库自动启用 `PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL`、`PRAGMA foreign_keys = ON` 和可配置 `busy_timeout_ms`。
-   - 写事务统一使用 `BEGIN IMMEDIATE` 并由实例级 `threading.RLock` 保护，支持多线程并发读写。
-2. **复合主键与原生租户隔离**：
-   - `sessions` 表使用复合主键 `PRIMARY KEY (tenant_id, session_id)`，`messages` 表通过 `FOREIGN KEY (tenant_id, session_id) REFERENCES sessions(tenant_id, session_id) ON DELETE CASCADE` 强关联。
-   - 打开旧版单列主键 SQLite 库时会自动执行向后兼容的增量迁移（补齐 `tenant_id` 与 `extra_json` 列），并在检测到跨租户主键碰撞时抛出 `PermissionError` 阻断劫持。
-3. **非破坏性幂等 Upsert**：
-   - `create_session()` 使用 `INSERT ... ON CONFLICT(...) DO UPDATE SET ...`，**绝不使用**会触发 `ON DELETE CASCADE` 清空历史消息的 `INSERT OR REPLACE`，重复创建或恢复同 ID 会话时完整保留既有消息与 Token 统计。
-4. **FTS5 全文检索与安全查询清洗**：
-   - 自动维护 `messages_fts` 虚拟表（`porter unicode61` 分词器）及 `AFTER INSERT/DELETE/UPDATE` 触发器；上下文压缩重写消息时索引实时同步。
-   - `_sanitize_fts5_query` 自动清除 NUL 字节（`\x00`）与特殊语法字符防止 FTS5 语法崩溃；对标点或子串查询自动优雅降级至参数化 `LIKE ... ESCAPE '\'`。
-5. **无损保留全部模型协议回放 Sidecar**：
-   - 除主列外，所有额外消息键均序列化至 `extra_json` 列并在读取时原样还原，确保跨进程重启或冷恢复后各协议多轮推理状态完整无损：
-     - `anthropic_content_blocks`（Anthropic `thinking` / `redacted_thinking` / `tool_use` 原始块）
-     - `google_content_parts`（Google Gemini `thought` 与 Base64 编码的 `thought_signature`）
-     - `codex_reasoning_items`、`codex_message_items`（OpenAI Responses API 加密推理项）
-     - `extra_content`、`display_kind`、`api_content`、`reasoning_content`、`is_context_summary`、`token_count`、`metadata`
-   - 兼容 `timestamp=None` 等边界输入，不会引发类型转换异常。
-
----
-
-### 1.3 多会话共享存储与多租户隔离（`ScopedSessionStore`）
-
-在桌面多标签页或云端多租户服务中，通常多个 `AIAgent` 共享同一个底层 `SessionStore` 实例。请遵循以下最佳实践：
-
-1. **所有权隔离（`_owns_session_store`）**：
-   只要是通过 `AIAgent(..., session_store=store)` 外部注入的存储，`_owns_session_store` 自动为 `False`；调用 `agent.close()` / `await agent.aclose()` **绝不会**关闭共享的 `store`，由宿主服务在进程停机时统一调用 `shared_store.close()`。
-2. **强制租户视图（`ScopedSessionStore`）**：
-   永远使用 `ScopedSessionStore(shared_store, tenant_id)` 包装后再注入给每个租户的 `AIAgent`：
-   - 对原生支持租户列的存储（`SQLiteSessionStore`、`InMemorySessionStore`），直接透传 `tenant_id=...` 走 SQL / 复合键原生隔离；
-   - 对未实现原生租户列的第三方自定义 `SessionStore`，自动采用长度前缀命名空间 `f"{len(tenant_id)}:{tenant_id}:{session_id}"` 进行透明隔离与结果过滤（避免分隔符注入碰撞），且 `ScopedSessionStore.close()` 恒为 no-op。
-   - **安全保证**：不同租户即便使用完全相同的 `session_id`（如 `"default"`），在读写、列表、`delete_session` 和 `session_search` 全文检索中均 100% 相互不可见。
-
-```python
-from hermes_core import (
-    AIAgent,
-    AgentConfig,
-    ProviderConfig,
-    SQLiteSessionStore,
-    ScopedSessionStore,
-)
-
-# 全局共享单个 SQLiteSessionStore（由宿主统一管理关闭）
-shared_db = SQLiteSessionStore("./enterprise_sessions.db")
-
-store_a = ScopedSessionStore(shared_db, tenant_id="tenant-alpha")
-store_b = ScopedSessionStore(shared_db, tenant_id="tenant-beta")
-
-# 两个租户均使用相同的 session_id="chat-001"，彼此完全隔离
-agent_a = AIAgent(
-    AgentConfig(provider=ProviderConfig(model="gpt-4o", api_key="sk-a"), session_id="chat-001"),
-    session_store=store_a,
-)
-agent_b = AIAgent(
-    AgentConfig(provider=ProviderConfig(model="gpt-4o", api_key="sk-b"), session_id="chat-001"),
-    session_store=store_b,
-)
-
-# 关闭单个 Agent 不会关闭 shared_db
-agent_a.close()
-agent_b.close()
-shared_db.close()
-```
-
-### 1.4 选型边界：SQLite vs 企业级数据库（PostgreSQL 等）
-
-| 维度 | `SQLiteSessionStore` | 自定义 PostgreSQL / MySQL / DynamoDB `SessionStore` |
-| :--- | :--- | :--- |
-| 适用场景 | 本地办公桌面端、单节点内网服务、无状态单 Pod 临时缓存、集成测试 | 多副本 K8s 水平扩展云端平台、跨可用区高可用、集中合规审计归档 |
-| 并发写入 | 单机 WAL 多读单写（支持 `busy_timeout_ms`） | 原生高并发 MVCC / 分区表 / 读写分离 |
-| 检索能力 | 内置 FTS5 + `LIKE` 降级 | `tsvector`/GIN 索引、pgvector 或 Elasticsearch 联动 |
-
-实现自定义企业级 `SessionStore` 只需继承 `SessionStore`（并可选声明 `_supports_tenant_scoping = True` 以配合 `ScopedSessionStore` 原生下推 `tenant_id` 参数）：
-
-```python
-from collections.abc import Mapping, Sequence
-from typing import Any
-from hermes_core.persistence import (
-    MessageRecord,
-    SearchHit,
-    SessionRecord,
-    SessionStore,
-    normalize_message_dict,
-)
-
-
-class PostgresSessionStore(SessionStore):
-    """自定义企业级数据库 SessionStore 骨架（配合连接池与 JSONB 列使用）。"""
-
-    _supports_tenant_scoping = True  # 启用 ScopedSessionStore 原生 tenant_id 下推
-
-    def __init__(self, pool: Any) -> None:
-        self._pool = pool
-
-    def create_session(
-        self,
-        session_id: str | None = None,
-        *,
-        model: str | None = None,
-        system_prompt: str | None = None,
-        parent_session_id: str | None = None,
-        title: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-        tenant_id: str = "",
-    ) -> SessionRecord:
-        # 使用 INSERT INTO sessions (...) VALUES (...) ON CONFLICT (tenant_id, session_id) DO UPDATE ...
-        return SessionRecord(
-            session_id=session_id or "generated-id",
-            tenant_id=tenant_id,
-            model=model,
-            system_prompt=system_prompt,
-            parent_session_id=parent_session_id,
-            title=title,
-            metadata=dict(metadata or {}),
-        )
-
-    def get_session(self, session_id: str, *, tenant_id: str = "") -> SessionRecord | None:
-        return None  # 按 (tenant_id, session_id) 查询 sessions 与 messages JSONB
-
-    def save_session(self, record: SessionRecord, *, tenant_id: str | None = None) -> None:
-        _ = (record, tenant_id)  # 在单事务中更新 sessions 并替换 messages
-
-    def append_message(
-        self,
-        session_id: str,
-        message: Mapping[str, Any] | MessageRecord,
-        *,
-        tenant_id: str = "",
-    ) -> None:
-        payload = normalize_message_dict(message)  # 完整保留所有 provider replay sidecar 字段
-        _ = (session_id, payload, tenant_id)
-
-    def update_messages(
-        self,
-        session_id: str,
-        messages: Sequence[Mapping[str, Any] | MessageRecord],
-        *,
-        tenant_id: str = "",
-    ) -> None:
-        _ = (session_id, [normalize_message_dict(m) for m in messages], tenant_id)
-
-    def list_sessions(
-        self,
-        *,
-        limit: int = 50,
-        offset: int = 0,
-        parent_session_id: str | None = None,
-        tenant_id: str = "",
-    ) -> list[SessionRecord]:
-        _ = (limit, offset, parent_session_id, tenant_id)
-        return []
-
-    def delete_session(self, session_id: str, *, tenant_id: str = "") -> bool:
-        _ = (session_id, tenant_id)
-        return False
-
-    def search_messages(
-        self,
-        query: str,
-        *,
-        limit: int = 20,
-        session_id: str | None = None,
-        roles: Sequence[str] | None = None,
-        tenant_id: str = "",
-    ) -> list[SearchHit]:
-        _ = (query, limit, session_id, roles, tenant_id)
-        return []
-```
-
----
-
-## 2. 长期记忆存储（`MemoryStore`）
-
-`MemoryStore` 用于保存跨会话复用的用户偏好、项目规范与环境事实，每个条目由 `(namespace, key)` 唯一标识（默认 `namespace="memory"`，支持如 `"user"`、`"project"` 等分域）：
-
-- **内置实现 `InMemoryMemoryStore`**：线程安全，支持传入初始字典或 `MemoryEntry` 序列，适合单进程快速启动与测试。
-- **提示词渲染与 Prompt Cache 不变量**：`MemoryStore.render_for_prompt(max_chars=6000)` 会按 `namespace` 和 `key` 确定性排序并截断，**仅在会话初始化（或显式压缩/刷新）构建静态系统提示词时快照注入一次**；会话中途调用 `memory` 工具增删条目不会破坏当轮 KV Prompt Cache。
-- **自定义数据库 `MemoryStore`**：继承 `MemoryStore` 并实现 `read`、`write`、`append`、`delete`、`list_entries`、`search` 6 个抽象方法（可选覆写 `render_for_prompt`）即可对接 PostgreSQL / Redis / 企业知识库。
-
----
-
-## 3. 技能库（`SkillSource`）与回合内技能工具
-
-### 3.1 `SkillDocument` 与单段 YAML Frontmatter 规范
-
-技能是面向一类任务的标准化操作手册（SOP），由 `SKILL.md` 和可选附带目录（`references/`、`templates/`、`assets/`、`scripts/`）构成：
-
-```markdown
----
-name: k8s-crashloop-triage
-description: Diagnose Kubernetes CrashLoopBackOff pods via events, previous logs, and probe checks
-category: ops
-tags: [kubernetes, troubleshooting]
-version: 1.0.0
----
-
-# CrashLoopBackOff 排查流程
-
-1. 先检查 `kubectl describe pod` 中的 Last State 与 OOMKilled 退出码（137）。
-2. 使用 `kubectl logs --previous` 获取崩溃前最后日志。
-3. 核对 livenessProbe 初始延迟与内存 limits。
-```
-
-- 在内存 `SkillDocument` 对象中，`content` **仅存储正文（不含 Frontmatter）**，元数据存放在 `name`/`description`/`category`/`tags`/`version`/`frontmatter` 字段中；写入磁盘时由 `render_skill_markdown(doc)` 渲染为**唯一一段规范 YAML Frontmatter**，杜绝双重 Frontmatter 污染。
-
-### 3.2 内置 `SkillSource` 实现与安全边界
-
-| 实现类 | 特点与安全防护 |
-| :--- | :--- |
-| `InMemorySkillSource(skills=None)` | 线程安全内存技能库，支持 `list_skills` / `get_skill` / `get_skill_file` / `save_skill` / `delete_skill` |
-| `DirectorySkillSource(directories, *, writable_dir=None, max_depth=6)` | 仅扫描调用方显式传入的目录列表（按先声明优先覆盖，`writable_dir` 优先级最高）；自动跳过 `.git`/`node_modules`/`.venv`/`__pycache__` 等目录；未配置 `writable_dir` 时写/删操作抛出 `PermissionError` |
-
-**`DirectorySkillSource` 符号链接与原子写防线**：
-- **读取防护**：遍历目录与支持文件全程使用 `entry.is_symlink()`、`follow_symlinks=False`、路径段符号链接检查及 `os.path.realpath` 越界 containment 校验，任何指向根目录外的符号链接 `SKILL.md`、目录或支持文件均被静默拒绝。
-- **写入防护**：`save_skill()` 写入前逐级检验 `skill_dir`、`SKILL.md` 与所有支持文件路径不包含符号链接组件且未逃逸 `writable_dir`，并通过同目录临时文件 + `os.replace()` 原子落盘，防止部分写入损坏或符号链接覆写攻击。
-
-### 3.3 回合内渐进式披露工具（`skills` 工具集）
-
-- `skills_list(category=...)`：仅返回轻量目录索引（`name`、`description`、`category`、`tags`），降低上下文占用。
-- `skill_view(name, file_path=...)`：加载完整技能正文或指定支持文件。**硬架构不变量：`skill_view` 严禁暴露 `offset`/`limit` 分页截断参数**，确保智能体完整阅读操作指令而不会遗漏关键安全步骤。
-- `skill_manage(action, ...)`：支持智能体在对话中主动 `create`、`edit`、`patch`（使用模糊匹配引擎 `fuzzy_find_and_replace`）、`write_file`、`remove_file`、`delete`。
-
----
-
-## 4. 会话后自动技能蒸馏（`SkillCurator`）
-
-`SkillCurator` 是纯依赖注入的会话后知识沉淀引擎，自动从复杂且成功的会话轨迹中提炼**类级别（Class-Level）**的可复用流程技能，过滤一次性日志、日期、工单号与机密信息。
-
-### 4.1 端到端执行流
-
-```mermaid
-sequenceDiagram
-    participant Caller as "宿主 / AIAgent (close / aclose / reset_session / curate_skills)"
-    participant Curator as "SkillCurator"
-    participant Redactor as "SecretRedactor"
-    participant Aux as "AuxiliaryClient (task='curator')"
-    participant Scanner as "scan_for_threats (fail-closed)"
-    participant Review as "CuratorReviewHandler"
-    participant Store as "SkillSource"
-
-    Caller->>Curator: "curate(messages, apply=..., force=...) / acurate(...)"
-    Curator->>Curator: "should_curate() 门控 (enabled / DEFAULT_MIN_MESSAGES=4 / min_tool_calls / 去重指纹)"
-    alt "未满足门控条件"
-        Curator-->>Caller: "CurationResult(status='skipped', skipped_reason=...)"
-    else "满足门控条件"
-        Curator->>Store: "list_skills() 获取现有技能目录避免重复创建"
-        Curator->>Redactor: "format_trajectory() 压缩轨迹并先行脱敏全部密钥"
-        Redactor-->>Curator: "脱敏后轨迹 (<= 60,000 chars)"
-        Curator->>Aux: "complete_text('curator', ...) (仅触发 pre/post_auxiliary_call)"
-        Aux-->>Curator: "JSON actions (受 max_skills_per_session 限额截断)"
-        Curator->>Scanner: "逐条校验 slug 与 scan_for_threats(blob, scope='context')"
-        alt "命中提示词注入或恶意内容"
-            Scanner-->>Curator: "拒绝该提案并记入 rejected"
-        end
-        alt "auto_apply=False (或 apply=False)"
-            Curator-->>Caller: "CurationResult(status='draft', proposals=..., rejected=...)"
-        else "auto_apply=True (或 apply=True)"
-            Curator->>Review: "review(proposal) (同步或异步; 异常时 fail-closed 拒绝)"
-            alt "审核通过"
-                Curator->>Store: "create (单段 Frontmatter) / patch (模糊匹配) / update"
-                Curator-->>Caller: "CurationResult(status='applied', applied=..., rejected=...)"
-            else "审核拒绝"
-                Curator-->>Caller: "记入 rejected，不修改 SkillSource"
-            end
-        end
-    end
-```
-
-### 4.2 关键设计与安全不变量
-
-1. **严格门控与幂等防重**：
-   - 自动触发时（`force=False`），必须同时满足 `SkillCuratorConfig.enabled=True`、存在 `SkillSource`、非系统消息数 `>= 4`（`DEFAULT_MIN_MESSAGES`）、助手工具调用总数 `>= config.min_tool_calls`。
-   - `AIAgent` 仅对根智能体（`_spawn_depth == 0`）在 `reset_session()`、`close()`（关闭客户端前）、`aclose()` 时自动触发 `auto_on_session_end`，并使用会话消息指纹原子去重：显式调用过 `curate_skills()` 后再 `close()`，或连续多次 `close()`，**绝不重复蒸馏**。
-   - 会话结束自动蒸馏中的任何异常均被安全捕获并记录日志，**绝不阻塞**会话重置或资源回收。
-2. **脱敏前置**：轨迹在发往辅助模型之前强制经 `SecretRedactor` 脱敏，模型返回的提案描述、正文、补丁与理由也会二次脱敏。
-3. **Hook 隔离**：蒸馏调用严格走 `AuxiliaryClient.complete_text("curator", ...)`，仅触发 `pre_auxiliary_call` / `post_auxiliary_call`，**绝不触发**主对话回合的 `pre_llm_call` / `post_llm_call`。
-4. **Fail-Closed 威胁扫描与人工审核**：每条提案均经 `hermes_core.approval.detection.scan_for_threats` 扫描（扫描器本身异常亦 fail-closed 拒绝）；当存在 `CuratorReviewHandler` 时，支持同步/异步返回值，处理器抛出异常同样 fail-closed 拒绝。
-5. **去重与增量修补**：蒸馏前自动注入现有技能目录提示词，引导模型优先输出 `patch`（使用 `fuzzy_find_and_replace` 精准修补正文或 Frontmatter）或 `update`，避免技能库膨胀。
-
-### 4.3 实战示例 A：本地办公端（自动落盘 + 审核回调）
+下例使用临时 SQLite 文件和本地模型替身。创建两个同名会话，再关闭连接、重新打开文件，检查历史、系统提示词和累计用量。
 
 ```python
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from hermes_core import (
-    AIAgent,
-    AgentConfig,
-    CurationResult,
-    DirectorySkillSource,
-    ProviderConfig,
-    SkillCurationProposal,
-    SkillCuratorConfig,
+    AIAgent, AgentConfig, LLMClient, LLMResponse, ProviderConfig,
+    SQLiteSessionStore, ScopedSessionStore, ToolRegistry, UsageInfo,
 )
 
 
-class LocalReviewGate:
-    """实现 CuratorReviewHandler 协议，可弹窗确认或按规则自动放行。"""
+class Fixture(LLMClient):
+    model = "fixture"
+    api_mode = "chat_completions"
+    provider_name = "offline"
 
-    def review(self, proposal: SkillCurationProposal) -> bool:
-        print(f"[技能提案] action={proposal.action} name={proposal.name} rationale={proposal.rationale}")
-        return proposal.action in ("create", "patch", "update")
+    def complete(self, messages, **options):
+        return LLMResponse(
+            content="收到",
+            finish_reason="stop",
+            usage=UsageInfo(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+        )
 
 
-skills_dir = Path("./local_skills")
-skill_source = DirectorySkillSource([skills_dir], writable_dir=skills_dir)
+config = AgentConfig(provider=ProviderConfig(model="fixture"), session_id="chat-001")
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "sessions.db"
+    with SQLiteSessionStore(path) as db:
+        first = ScopedSessionStore(db, "alpha")
+        second = ScopedSessionStore(db, "beta")
+        second.create_session("chat-001")
+        with AIAgent(config, llm_client=Fixture(), session_store=first, tool_registry=ToolRegistry()) as agent:
+            result = agent.run_conversation("检查工单 ticket42", system_message="使用中文回复")
+            assert result.completed and not result.metadata.get("persistence_errors")
+        assert len(first.search_messages("ticket42")) == 1
+        assert not second.search_messages("ticket42")
+        assert not second.get_session("chat-001").messages
 
-agent = AIAgent(
-    AgentConfig(
-        provider=ProviderConfig(model="gpt-4o", api_key="sk-local"),
-        auxiliary_providers={
-            "curator": ProviderConfig(model="gpt-4o-mini", api_key="sk-local"),
-        },
-        skill_curator=SkillCuratorConfig(
-            enabled=True,
-            auto_on_session_end=True,
-            auto_apply=True,
-            min_tool_calls=3,
-            max_skills_per_session=2,
-        ),
-    ),
-    skill_source=skill_source,
-    curator_review_handler=LocalReviewGate(),
-)
-
-# 也可手动触发（force=True 跳过消息/工具数阈值；close() 时因指纹一致不会重复蒸馏）
-result: CurationResult = agent.curate_skills(force=True)
-print(result.status, result.applied, result.rejected)
-agent.close()
+    with SQLiteSessionStore(path) as db:
+        scoped = ScopedSessionStore(db, "alpha")
+        with AIAgent(config, llm_client=Fixture(), session_store=scoped, tool_registry=ToolRegistry()) as agent:
+            assert agent.history[-1]["content"] == "收到"
+            assert "使用中文回复" in agent.system_prompt
+            assert agent.session_usage["total_tokens"] == 12
 ```
 
-### 4.4 实战示例 B：云端多租户（Draft 草稿模式 + 异步审核工作流）
+`AIAgent` 构造时读取给定的 `session_id`，若没有该会话则创建。省略会话 ID 时会生成新值。`reset_session(existing_id)` 可以恢复同一存储中的另一会话。新实例仍需宿主注入当前模型路由、凭据、工具和审批策略。自动恢复的范围不包括后台进程、审批授权、临时工作目录、待办清单和中断令牌。
 
-在云端多租户平台中，推荐设置 `auto_apply=False` 让 `acurate_skills()` 仅生成安全扫描通过的 `SkillCurationProposal` 草稿，推入工单/PR 审核系统后再决定是否落库：
+宿主传入的存储由宿主关闭。`ScopedSessionStore.close()` 不关闭底层连接。结束服务前，等所有使用者退出后再关闭共享存储。
+
+### 1.2 数据结构和接口
+
+[数据模型及抽象接口](../hermes_core/runtime/protocols.py) 可从 `hermes_core.persistence` 导入。
+
+| 类型 | 字段和用途 |
+| --- | --- |
+| `SessionRecord` | `session_id`、`tenant_id`、`parent_session_id`、`model`、`title`、`messages`、`system_prompt`、`created_at`、`updated_at`、`metadata`、`message_revision`、`tool_call_count` 及输入、输出、缓存、推理和总用量 |
+| `MessageRecord` | `role`、`content`、`tool_call_id`、`tool_calls`、`tool_name`、`reasoning`、`reasoning_details`、`finish_reason`、`token_count`、`timestamp`、`metadata`、`id` |
+| `SearchHit` | `session_id`、`message_index`、`role`、`snippet`、`score`、`timestamp`、`session_title` 和 `metadata` |
+
+`MessageRecord.to_api_message()` 用于模型消息格式。持久化记录可调用 `normalize_message_dict`，它会复制嵌套内容，保留时间戳、令牌数、元数据等存储字段。直接传入消息字典可保留各协议的扩展键。SQLite 将额外字段存入 `extra_json`，包括 `anthropic_content_blocks`、`google_content_parts`、`codex_reasoning_items`、`codex_message_items`。能否在下一次请求中复用原生块还取决于适配器和生效路由，参见[模型协议](./providers.md)。
+
+`SessionStore` 有 8 个抽象方法，支持 `create`、`get` 和 `save` 简写。以下是宿主接入时最常用的调用。
+
+| 方法 | 语义 |
+| --- | --- |
+| `create_session(session_id=None, ...)` | 创建记录。内置实现重复创建同一会话会保留已有消息，传入的部分元数据可能更新 |
+| `get_session(session_id)` | 返回完整快照，缺失时返回 `None` |
+| `save_session(record)` | 整体保存记录与消息。可能覆盖快照之后发生的独立用量和提示词变动，常规记账应使用增量接口 |
+| `append_message(session_id, message)` | 追加一条消息，内置实现会递增消息版本 |
+| `update_messages(session_id, messages)` | 整体替换消息，适用于压缩或修复。内置实现支持 `expected_revision` |
+| `list_sessions(limit=50, offset=0, parent_session_id=None)` | 按最近更新时间降序列出会话，可筛选子会话 |
+| `delete_session(session_id)` | 删除记录及其下属消息，返回是否存在。不会自动删除独立的子会话记录 |
+| `search_messages(query, limit=20, session_id=None, roles=None)` | 通过关键词检索，可按会话和角色过滤 |
+
+`close()`、`add_usage(session_id, usage)` 和 `update_prompt(session_id, system_prompt, system_message=...)` 提供基类实现。内置存储分别更新用量和提示词，不会为每次记账重写历史。`metadata["_hermes_system_message"]` 是 SDK 保留的会话级指令，冷恢复后压缩重建提示词时会再次使用。宿主不要占用该键。
+
+### 1.3 用量、版本与失败处理
+
+每次主回合取得模型响应后，SDK 累计本轮和当前实例的用量，并尝试将非零增量写入存储。后续工具失败、模型报错或中断时，此前已写入的用量仍保留。服务端未返回的用量无法由此机制还原。`agent.session_usage` 是当前实例持有的累计值，其他进程的写入不会自动推送给已有实例。
+
+| 请求用量字段 | `SessionRecord` 字段 |
+| --- | --- |
+| `prompt_tokens`、`completion_tokens` | `input_tokens`、`output_tokens` |
+| `cached_tokens`、`cache_creation_tokens` | `cache_read_tokens`、`cache_write_tokens` |
+| `reasoning_tokens` | `reasoning_tokens` |
+| `total_tokens` | `total_tokens`，缺失或零值时按本次输入与输出之和补足 |
+
+子任务各自使用独立会话，辅助调用另有 `post_auxiliary_call` 事件。宿主做成本核算时应定义统计范围与请求去重规则，避免把本轮结果、累计值及同一调用的多份事件相加。`add_usage` 接收增量，重复提交会再次累加。
+
+`message_revision` 只跟踪消息版本。内置存储在追加或替换历史时递增，更新提示词及用量不会改变它。`update_messages(..., expected_revision=n)` 在同一写入操作内检查版本，冲突抛出 `RuntimeError`。不传期望版本会直接替换。`save_session` 在记录携带版本时同样检查，但版本无法检测单独的元数据与计数更新。
+
+```python
+from hermes_core import InMemorySessionStore, MessageRecord
+
+store = InMemorySessionStore()
+before = store.create_session("review")
+store.append_message("review", MessageRecord("user", "新消息", timestamp=123))
+try:
+    store.update_messages("review", before.messages, expected_revision=before.message_revision)
+except RuntimeError as exc:
+    assert "revision" in str(exc)
+else:
+    raise AssertionError("过期快照应被拒绝")
+current = store.get_session("review")
+assert current.messages[0]["timestamp"] == 123
+store.close()
+```
+
+**分别判断模型完成与存储成功。** 对象返回时检查 `TurnResult.completed`、`failed`、`interrupted` 以及 `metadata`。流式调用检查 `TURN_END.data` 并等待流正常结束。写入失败可能与 `completed=True` 同时出现，错误字段含 `persisted=False`、`persistence_errors` 和可能为空的 `message_revision`。成功时这些错误字段可缺省。初始化异常或流未正常结束时，应按结果未确认处理。
+
+1. 在继续请求前暂停该会话，读取最新记录，核对 `persistence_errors` 指出的操作及异常类型。
+2. 若只有消息写入失败，并已确认本轮结果包含完整历史，使用非系统消息和非空期望版本做条件补写。发生冲突时先核对其他写者的提交。
+3. 若涉及 `add_usage` 或 `update_prompt`，分别核对计数和提示词。模型返回的整轮用量不能直接作为未记账增量。
+4. 恢复实例前先确认外部工具副作用和写入状态。重放整轮可能重复发送请求、修改文件或再次计费。
+
+`agent.compress_now()` 用于当前会话。传入 `messages=...` 时使用独立的压缩引擎处理外部消息，不替换活动会话。异步压缩回写还会检查会话、回合和消息版本，避免取消后的旧结果覆盖新会话。
+
+## 2. SQLite、租户视图与自定义存储
+
+### 2.1 连接和调度
+
+[SQLiteSessionStore](../hermes_core/persistence/sqlite_store.py) 由宿主传入路径。文件库开启 WAL、`synchronous=NORMAL` 和外键检查。实例内使用 `RLock` 保护连接，追加消息、历史替换和迁移等多步操作采用 `BEGIN IMMEDIATE`，用量通过单条 `UPDATE` 累加。`busy_timeout_ms` 默认 5000，单位为毫秒，只控制数据库锁等待。
+
+- 同进程可共享一个实例。同一台机器上的多个进程各自打开本地文件连接，避免传递已打开的连接。`":memory:"` 适合单连接测试。
+- **宿主按 `(tenant_id, session_id)` 排队整个回合，取得执行权后再创建或恢复 Agent。** 即使两个请求没有时间重叠，复用旧实例也可能漏掉其他进程已经提交的历史。
+- 调度器还应协调相同工作区、共享技能目录与长期记忆的写入。在途工具、后台写任务和自动蒸馏退出后再释放资源。领取任务的数据库事务应短暂，模型调用与审批放在事务外。参见[单机多进程共享本地 SQLite](./local-sqlite-workers.md)。
+- 多机部署由宿主选择共享数据库和调度服务，并为数据访问、迁移、连接池与冲突处理提供相应实现。
+
+### 2.2 迁移与搜索
+
+新库的 `sessions` 表以 `(tenant_id, session_id)` 为主键。`messages` 通过复合外键关联，同一会话按 `msg_index`、`id` 排序。升级已有库前先备份，打开时按需添加 `tenant_id`、`extra_json`、`total_tokens` 和 `message_revision`。首次添加总量列时，以历史输入加输出初始化。旧版单列主键仍保留原有唯一性，不同租户重用相同 ID 可能触发 `PermissionError`。需要复合主键语义时，宿主应安排迁移并核对数据。
+
+`fts5_enabled` 表示当前连接是否启用了 FTS5。启用后，`messages_fts` 使用 `porter unicode61`，通过消息表触发器维护。检索会清理查询表达式并对结果排序。FTS5 不可用、没有命中或遇到可处理的查询错误时，后端尝试参数化 `LIKE`。两种路径的匹配与排序不同，实际检索效果应以业务语言和样本验证。
+
+### 2.3 租户视图
+
+由宿主从已认证身份派生非空 `tenant_id`，构造 `ScopedSessionStore(inner, tenant_id)` 并注入对应 Agent。包装器约束通过该视图访问的记录，持有底层存储的代码仍可直接调用底层接口。
+
+- 内置 SQLite 和内存后端原生接收 `tenant_id`。使用复合键时，同一会话 ID 可以在不同租户分别存在。
+- 未声明原生租户支持的后端使用 `f"{len(tenant_id)}:{tenant_id}:{session_id}"` 命名空间，同时处理父会话 ID。列表按页读取，过滤后才应用目标偏移。通用搜索从至少 100 条候选开始扩大范围。后端若强制截断候选，仍可能漏查。
+- 该视图只覆盖会话记录。对不同租户分别分配记忆、技能、工作区、工具、终端和审批上下文。
+
+**同一租户内还要划分成员权限。** 内置 [`session_search`](../hermes_core/tools/builtin/session_search.py) 能浏览会话、按 ID 读取消息、搜索并展开命中。若多位成员共用租户，宿主应在存储视图的 `list_sessions`、`get_session` 和 `search_messages` 等入口统一执行授权，连同标题、摘要、父会话和委派任务一起检查。无法确定当前成员时，先从允许的工具中移除会话检索。参见[官方 main 关于群聊召回的改动](./main-tracking.md#delta)。
+
+以下离线示例验证默认租户边界。只改变当前会话 ID，仍然能在同一租户中找到另一条会话。
+
+```python
+from hermes_core import ScopedSessionStore, SQLiteSessionStore
+from hermes_core.tools.builtin.session_search import session_search_tool
+
+with SQLiteSessionStore(":memory:") as db:
+    team = ScopedSessionStore(db, "team")
+    other = ScopedSessionStore(db, "other")
+    team.create_session("alice")
+    team.append_message("alice", {"role": "user", "content": "quarterly report-42"})
+    for options in ({}, {"query": "quarterly"}, {"session_id": "alice"}):
+        assert "report-42" in session_search_tool(store=team, current_session_id="bob", **options)
+        assert "report-42" not in session_search_tool(store=other, current_session_id="bob", **options)
+```
+
+### 2.4 接入其他数据库
+
+继承 `SessionStore` 并实现上述 8 个抽象方法。基类的用量和提示词更新通过读取与保存快照完成。多写者环境应提供原子增量与独立更新。若声明 `_supports_tenant_scoping=True`，需要让租户视图调用的各存储方法支持 `tenant_id` 关键字。仅当实现支持条件替换时，才在 `SessionRecord` 返回非空 `message_revision`。
+
+下面的验收函数适用于实现了上述增强接口的后端。它会创建两条测试记录并删除，请使用空的测试数据库。
+
+```python
+from hermes_core import ScopedSessionStore, SQLiteSessionStore
+
+
+def verify_backend(store):
+    left = ScopedSessionStore(store, "left")
+    right = ScopedSessionStore(store, "right")
+    left.create_session("case")
+    right.create_session("case")
+    left.append_message("case", {"role": "user", "content": "sample", "timestamp": 123})
+    version = left.get_session("case").message_revision
+    left.add_usage("case", {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 5})
+    left.update_prompt("case", "instructions", system_message="session rule")
+    snapshot = left.get_session("case")
+    assert snapshot.message_revision == version
+    assert snapshot.total_tokens == 5
+    assert snapshot.messages[0]["timestamp"] == 123
+    assert not right.search_messages("sample")
+    assert left.delete_session("case") and right.get_session("case") is not None
+    assert right.delete_session("case")
+
+
+with SQLiteSessionStore(":memory:") as db:
+    verify_backend(db)
+```
+
+## 3. 长期记忆
+
+`MemoryStore` 以 `(namespace, key)` 标识记录，默认命名空间为 `memory`。`InMemoryMemoryStore` 可用字典或 `MemoryEntry` 序列初始化。自定义后端实现 `read`、`write`、`append`、`delete`、`list_entries` 和 `search`。跨用户共享服务时，应在接口外绑定经过授权的用户或团队范围。
+
+`render_for_prompt(max_chars=6000)` 按命名空间和键名排序渲染。会话提示词在首次构建时读取快照。中途修改可通过记忆工具读取，已有系统提示词保持稳定，直到实际压缩重建、重置到新会话，或宿主显式调用 `reconfigure(refresh_prompt=True)` 后重新构建。
+
+```python
+from hermes_core import InMemoryMemoryStore
+
+memory = InMemoryMemoryStore({"language": "中文"})
+memory.write("format", "周报", namespace="project")
+memory.append("format", "附风险清单", namespace="project")
+assert memory.read("format", namespace="project").content == "周报\n附风险清单"
+assert "中文" in memory.render_for_prompt()
+```
+
+## 4. 技能库与目录文件
+
+### 4.1 数据布局
+
+`SkillDocument.content` 存正文，`name`、`description`、`category`、`tags`、`version` 和 `frontmatter` 保存元数据。`render_skill_markdown` 将这些字段渲染为带 YAML 头的 `SKILL.md`。创建 `SkillDocument` 时只传正文，避免重复插入 YAML 头。通过 `skill_manage` 创建或整篇编辑时则传完整 Markdown，头部需含 `name` 和 `description`。
+
+```markdown
+---
+name: weekly-report
+description: 按团队模板整理本周进展、风险和负责人
+category: office
+tags: [report, weekly]
+version: 1.0.0
+---
+
+# 周报整理
+
+1. 按项目合并进展，并标记已完成与待确认事项。
+2. 为每项风险列出负责人和下一次检查时间。
+```
+
+### 4.2 读取、更新和删除
+
+`InMemorySkillSource` 适合测试与内存型目录。`DirectorySkillSource(directories, writable_dir=None, max_depth=6)` 扫描显式提供的目录。可写目录优先，随后按声明顺序查找同名技能。未指定可写目录时，保存与删除会引发 `PermissionError`。
+
+- `skills_list` 返回轻量目录，`skill_view` 返回完整手册或指定支持文件。手册不提供 `offset` 和 `limit` 分页。
+- `skill_manage` 支持 `create`、`edit`、`patch`、`write_file`、`remove_file` 和 `delete`。工具创建时名称最多 64 个字符，正文输入上限 100,000 字符。支持文件路径位于 `references/`、`templates/`、`scripts/` 或 `assets/`，`write_file` 单次输入上限 1 MiB。
+- 目录后端避免跟随符号链接，跳过常见版本库、依赖和缓存目录。`files` 提供文本附件。无法按 UTF-8 解码或含空字节的内容不作为文本附件载入。正文编辑时，未改动的附件保持原有字节、权限和时间，省略附件不会删除磁盘文件。
+- 显式删除单个可写附件使用 `skill_manage(action="remove_file", ...)` 或目录后端的 `remove_skill_file`。保存时拒绝新增技能目录与分类目录冲突。旧布局中的父技能若含嵌套技能，删除父技能时保留下层目录。
+- 单个目标文件通过同目录临时文件和 `os.replace` 更新，多文件操作不提供整批事务。批量工具请求失败时检查返回的 `applied`，重试前核对实际目录。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from hermes_core import DirectorySkillSource, SkillDocument
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    source = DirectorySkillSource([root], writable_dir=root)
+    source.save_skill(SkillDocument(
+        name="weekly-report",
+        description="生成周报",
+        content="汇总风险与负责人。",
+        category="office",
+        files={"templates/report.md": "本周进展"},
+    ))
+    doc = source.get_skill("weekly-report")
+    doc.content = "整理进展、风险与负责人。"
+    source.save_skill(doc)
+    assert source.get_skill_file(doc.name, "templates/report.md") == "本周进展"
+    assert source.remove_skill_file(doc.name, "templates/report.md")
+    assert source.get_skill_file(doc.name, "templates/report.md") is None
+```
+
+## 5. 会话后技能蒸馏
+
+### 5.1 自动触发与显式调用
+
+[SkillCurator](../hermes_core/agent/curator.py) 从对话轨迹中提议创建或更新可复用的技能。**自动蒸馏默认关闭，开启后默认允许应用提案。** 需要人工审批的宿主可先设置 `auto_apply=False` 并显式取得草稿。
+
+| `SkillCuratorConfig` 字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `enabled` | `False` | 控制普通资格判断和自动蒸馏 |
+| `auto_on_session_end` | `True` | 根 Agent 在重置或空闲关闭时尝试自动蒸馏 |
+| `auto_apply` | `True` | 允许已通过校验及可选审核的提案写入技能库 |
+| `min_tool_calls` | `3` | 普通流程所需的助手工具调用数，另需至少 4 条非系统消息 |
+| `max_skills_per_session` | `3` | 每次解析保留的有效提案上限 |
+
+`agent.curate_skills` 和 `await agent.acurate_skills` 默认 `force=True`，会跳过 `enabled`、消息数和工具数门槛，但仍需技能库和非空轨迹。底层 `SkillCurator.curate` / `acurate` 默认 `force=False`。`apply` 显式值优先于 `auto_apply`。
+
+`reset_session()`、空闲时的 `close()` 或 `aclose()` 只对符合条件的根会话尝试自动蒸馏，已触发中断时跳过。自动处理使用进程内的角色、内容长度和调用数指纹减少重复执行。显式调用返回非错误结果后会更新指纹。指纹不跨 Worker 持久化，也不适合充当发布幂等键。关闭在途回合以取消为主，需要可靠取得草稿时，在关闭前显式调用并保存结果。
+
+### 5.2 审核与返回状态
+
+```mermaid
+flowchart TD
+    A["检查技能库、会话轨迹和触发条件"] --> B["生成目录摘要并整理会话内容"]
+    B --> C["辅助模型执行 curator 任务"]
+    C --> D["解析 actions 并逐项校验与扫描"]
+    D -->|仅草稿| E["返回 draft"]
+    D -->|允许写入| F["调用可选的审核处理器"]
+    F -->|批准或未配置处理器| G["逐项创建、更新或打补丁"]
+    F -->|拒绝或异常| H["记录 rejected"]
+    G --> I["返回应用结果"]
+```
+
+1. 路由按 `curator`、`skill_curator`、`default` 和主模型依次解析。调用触发 `pre_auxiliary_call` 与 `post_auxiliary_call`。宿主可通过后者记录辅助模型、耗时和用量。
+2. 轨迹忽略系统消息。单条工具结果保留至约 1,200 字符，普通文本约 3,000 字符，工具参数约 400 字符，整体默认限额 60,000 字符。轨迹按配置脱敏。技能目录摘要会另行发送，宿主应检查该目录和模型路由的数据访问权限。
+3. 提案支持 `create`、`patch` 和 `update`。按名称、必填内容和风险扫描过滤，扫描异常会拒绝相应提案。写入阶段可传 `curator_review_handler`，接受可调用对象或 `review(proposal)`，支持同步或异步结果。未配置处理器时跳过人工复核。处理器异常时拒绝该提案。
+4. `CurationResult.status` 可取 `draft`、`applied`、`skipped`、`error`。`draft` 保留候选且不写入，`applied` 表示至少一项成功。检查 `proposals`、`applied`、`rejected`、`skipped_reason` 和 `error` 了解部分失败。自动蒸馏可能增加结束会话的等待时间。
+
+### 5.3 离线验证草稿和审核
+
+以下示例使用确定性模型生成固定提案，先生成草稿，再独立调用一次带审核的写入流程。实际发布时若要求审核内容与落库内容逐字一致，应保存已审核的草稿，再由宿主发布同一份数据。第二次模型调用可能生成不同提案。
 
 ```python
 import asyncio
+import json
 from hermes_core import (
-    AIAgent,
-    AgentConfig,
-    InMemorySkillSource,
-    ProviderConfig,
-    SkillCuratorConfig,
-    SkillDocument,
+    AIAgent, AgentConfig, InMemorySkillSource, LLMClient, LLMResponse,
+    ProviderConfig, SkillCuratorConfig, ToolRegistry,
 )
 
 
-async def distill_draft_proposals(agent: AIAgent) -> None:
-    # 仅生成草案，不直接写入 SkillSource
-    result = await agent.acurate_skills(apply=False, force=True)
-    if result.status == "draft":
-        for proposal in result.proposals:
-            print(f"待运营审批技能: {proposal.name} ({proposal.action}) - {proposal.description}")
-            # 业务侧人工审批通过后，再写入租户/团队专属技能库或 Git 仓库
+class DraftClient(LLMClient):
+    provider_name = "offline"
+    api_mode = "chat_completions"
+    model = "fixture"
+
+    def complete(self, messages, **options):
+        if options.get("stream", True):
+            return LLMResponse(content="已整理报告。")
+        proposal = {
+            "action": "create",
+            "name": "report-review",
+            "description": "复核周报",
+            "content": "逐项核对进度与负责人。",
+        }
+        return LLMResponse(content=json.dumps({"actions": [proposal]}, ensure_ascii=False))
 
 
-async def main() -> None:
-    skill_source = InMemorySkillSource([
-        SkillDocument(
-            name="postgres-index-audit",
-            description="Analyze slow Postgres queries with EXPLAIN ANALYZE",
-            content="Always verify index selectivity before adding composite indexes.",
-        )
-    ])
-    agent = AIAgent(
-        AgentConfig(
-            provider=ProviderConfig(model="gpt-4o", api_key="sk-cloud"),
-            skill_curator=SkillCuratorConfig(
-                enabled=True,
-                auto_on_session_end=False,
-                auto_apply=False,
-            ),
-        ),
-        skill_source=skill_source,
+async def main():
+    source = InMemorySkillSource()
+    config = AgentConfig(
+        provider=ProviderConfig(model="fixture"),
+        skill_curator=SkillCuratorConfig(enabled=True, auto_on_session_end=False, auto_apply=False),
     )
-    await distill_draft_proposals(agent)
-    await agent.aclose()
+
+    def review(proposal):
+        return proposal.action == "create" and proposal.name == "report-review"
+
+    async with AIAgent(
+        config, llm_client=DraftClient(), skill_source=source,
+        curator_review_handler=review, tool_registry=ToolRegistry(),
+    ) as agent:
+        turn = await agent.arun_conversation("整理周报")
+        assert turn.completed
+        draft = await agent.acurate_skills(apply=False, force=True)
+        assert draft.status == "draft" and not source.list_skills()
+        result = await agent.acurate_skills(apply=True, force=True)
+        assert result.status == "applied" and result.applied == ("report-review",)
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
----
-
-## 延伸阅读
-
-- [配置参考与运行时热更新](./configuration.md)
-- [工具系统、MCP 与生命周期钩子](./tools-and-mcp.md)
-- [安全模型与审批闸门](./security-and-approval.md)
-- [企业 Harness 实战蓝图](./enterprise-harness-guide.md)
-- [完整 API 参考](./api-reference.md)
+[本地办公示例](../examples/local_office_harness.py) 演示自动应用、可写目录和审核回调。相关测试见[存储一致性](../tests/test_store_consistency.py)、[会话恢复](../tests/test_lifecycle_regressions.py)、[回合记账](../tests/test_turn_consistency.py)及[附件变更](../tests/test_tool_regressions.py)。

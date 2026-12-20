@@ -19,16 +19,28 @@ All changes under `hermes_core/` MUST preserve the invariants enforced by `tests
 
 ## Development Commands
 
+Use the repository root and the checked-in `uv.lock`. Source builds use maturin and require Cargo, Rust and a system linker. Rebuild after changes under `rust/` before checking native parity.
+
 ```bash
 # Provision / update Python 3.14 environment
-uv sync --python 3.14 --group dev
+uv sync --python 3.14 --group dev --frozen
 
-# Run full test suite (invariants, runtime, persistence, approval, terminal, providers, tools, agent E2E)
-uv run pytest
+# Rebuild the extension after editing Rust
+uv run --frozen maturin develop --release
+uv run --frozen python -c "from hermes_core._accel import HAS_NATIVE; print(HAS_NATIVE)"
+
+# Show skipped native checks when the extension is unavailable
+uv run --frozen pytest -q -rs
 
 # Lint with ruff
-uv run ruff check hermes_core tests examples
+uv run --frozen ruff check hermes_core tests examples
 
 # Verify clean-room import with empty environment
-env -i HOME=/nonexistent PATH=/usr/bin:/bin .venv/bin/python -c "import hermes_core; print(hermes_core.__version__)"
+env -i HOME=/nonexistent PATH=/usr/bin:/bin .venv/bin/python -B -c "import hermes_core; print(hermes_core.__version__)"
 ```
+
+## Maintenance references
+
+- The [documentation index](docs/index.md) covers public interfaces, configuration, examples and host responsibilities. The four scripts in [examples/](examples/) use offline model clients by default.
+- The [main tracking guide](docs/main-tracking.md) records the two upstream snapshots, source locations, test coverage and pending reviews. Check equivalent behavior in both `agent/loop.py` and `agent/async_loop.py` when porting turn changes.
+- A single agent serializes its turns. The [host coordination example](docs/local-sqlite-workers.md) covers independent processes sharing a SQLite store or writable workspace. Keep cross-process scheduling in the host.

@@ -1,368 +1,383 @@
-# 模型协议层与企业网关集成（Providers）
+# 模型协议与企业网关集成
 
-> 导航：[文档首页](./index.md) · [配置与热更新](./configuration.md) · [企业级 Harness 实战指南](./enterprise-harness-guide.md) · [API 参考](./api-reference.md)
+先选择网关实际接受的协议，再配置模型标识、地址、认证和上下文窗口。`ProviderConfig.api_mode` 决定调用哪个 SDK 方法。`model` 传给服务端，也参与本地的参数选择和窗口估算。第三方网关使用模型别名时，建议显式填写 `context_length` 和 `max_output_tokens`。
 
-`hermes_core.providers` 为企业 AI Agent 提供统一、强隔离、零隐式环境变量读取的 LLM 协议层。无论底层调用的是 OpenAI、Anthropic、Google Gemini 还是企业统一 LLM 网关，`AIAgent` 始终只面向单一抽象契约 `LLMClient` -> `LLMResponse`。
+[文档首页](./index.md) · [配置与热更新](./configuration.md) · [工具与 MCP](./tools-and-mcp.md) · [企业集成](./enterprise-harness-guide.md) · [API 参考](./api-reference.md)
 
----
+## 1. 选择协议
 
-## 1. 四大标准协议对比矩阵
+| `ApiMode` | 客户端 | 默认服务地址 | 调用入口 |
+| --- | --- | --- | --- |
+| `CHAT_COMPLETIONS` | `OpenAIClient` | `https://api.openai.com/v1` | `chat.completions.create` |
+| `RESPONSES` | `OpenAIClient` | `https://api.openai.com/v1` | `responses.create` |
+| `ANTHROPIC` | `AnthropicClient` | `https://api.anthropic.com` | `messages.create` |
+| `GOOGLE_GENAI` | `GoogleGenAIClient` | `https://generativelanguage.googleapis.com` | `models.generate_content` 或 `models.generate_content_stream` |
 
-`hermes-core` 采用 **零 extras 一体化打包**（`openai`、`anthropic`、`google-genai` 均内置于核心依赖中，开箱即用），同时所有底层 SDK 均保持 **懒加载（lazy import）**，确保 `import hermes_core` 启动极速且无任何导入期副作用。
+三套 SDK 随包安装，在适配器需要时导入。默认协议为 `chat_completions`。创建客户端时，`create_llm_client` 默认检查模型名非空，不会向服务端查询模型是否存在。
 
-| 维度 | `ApiMode.CHAT_COMPLETIONS` | `ApiMode.RESPONSES` | `ApiMode.ANTHROPIC` | `ApiMode.GOOGLE_GENAI` |
-| :--- | :--- | :--- | :--- | :--- |
-| **适配类** | `OpenAIClient` | `OpenAIClient` | `AnthropicClient` | `GoogleGenAIClient` |
-| **底层 SDK** | `openai`（懒加载） | `openai`（懒加载） | `anthropic`（懒加载） | `google-genai`（懒加载） |
-| **典型场景** | OpenAI Chat / 企业兼容网关 / vLLM / Azure OpenAI 网关 | OpenAI GPT-5 / o 系列无状态 Responses API | Claude 3.5 / 3.7 / 4 / 4.5 / 4.6 / 4.7+ | Gemini 2.0 / 2.5 / 3.x（原生协议与网关） |
-| **默认端点** | `https://api.openai.com/v1` | `https://api.openai.com/v1` | `https://api.anthropic.com` | `https://generativelanguage.googleapis.com` |
-| **流式接口** | `chat.completions.create(stream=True)` + `stream_options` 自降级 | `responses.create(stream=True)` + `_ResponsesStreamAssembler` | `messages.create(stream=True)` + `_UsageNormalizingStream` | `models.generate_content_stream(...)` |
-| **Prompt Caching** | 自动前缀 + `prompt_cache_key`（<=64 字符） | 顶层 `prompt_cache_key`（<=64 字符） | 写时复制 4 断点 `cache_control`（5m / 1h TTL） | 显式/隐式缓存统计 `cached_content_token_count` |
-| **推理与思维链回放** | `reasoning_effort`；第一方自动剥离 `reasoning_content` | `store=False` + `codex_reasoning_items` 加密回放（按 issuer/model 校验） | 自适应 / 手动 `thinking` + `anthropic_content_blocks` 签名回放 | `ThinkingConfig` + `google_content_parts`（含 base64 `thought_signature`） |
-| **`tool_choice` 支持** | `auto` / `required` / `none` / 指定函数 | `auto` / `required` / `none` / 指定函数 | 映射为 `auto` / `any` / `none` / `{"type": "tool", "name": ...}` | 映射为 `FunctionCallingConfig(mode="AUTO" \| "ANY" \| "NONE")` |
-| **Usage 归一化** | `UsageInfo.from_openai` | `UsageInfo.from_responses` | `UsageInfo.from_anthropic`（`prompt_tokens` 已合并缓存读写） | `UsageInfo.from_google_genai`（含 `reasoning_tokens`） |
+- **要运行完整回合**，使用 `AIAgent.run_conversation`、`arun_conversation` 或 `astream`。回合负责派发工具、切换路由、压缩上下文和更新会话。前两种方法返回 `TurnResult`，业务代码应检查 `completed`、`failure_reason` 与 `interrupted`。使用 `astream` 时检查 `TURN_END` 事件。`chat()` 只返回文本，可能包含未完成的部分回答。
+- **只需一次模型响应**，使用 `client.complete` 或 `await client.acomplete` 获取 `LLMResponse`，再由宿主处理 `tool_calls`。三个内置适配器的 `acomplete` 均通过 `asyncio.to_thread` 执行同步 SDK 请求。自定义客户端可覆盖该方法使用原生异步传输。
+- **只想检查请求格式**，使用下表中的构造方法。它们可以离线运行。SDK 后续还可能合并请求头、序列化参数并应用传输配置。
 
-> **统一 Token 口径**：所有协议返回的 `UsageInfo.prompt_tokens` 均统一为 **总输入 Token 数（包含缓存读取与缓存创建 Token）**，消除 Anthropic（`input_tokens` 不含缓存）与 OpenAI/Google 的统计差异，方便上层直接做上下文预算与计费核算。
+| 协议 | 离线检查方法 | 重点检查 |
+| --- | --- | --- |
+| Chat | `build_chat_request_kwargs` | `messages`、嵌套函数声明、输出上限字段 |
+| Responses | `build_responses_request_kwargs` | `instructions`、`input`、扁平函数声明、`store` |
+| Anthropic | `build_request_kwargs` | `system`、`messages`、`input_schema`、思考和缓存块 |
+| Gemini | `build_request_payload` | 返回模型名、`contents` 列表和配置字典，最后才转换成 SDK 类型 |
 
----
+### 用同一份工具声明检查四个协议
 
-## 2. 企业 LLM 网关集成指南
-
-企业生产环境通常不会让应用直连公网模型厂商，而是统一经由内部 AI Gateway（如 LiteLLM Enterprise、APISIX/Envoy AI Gateway、自研鉴权代理）完成租户认证、配额限流与审计。
-
-```mermaid
-flowchart LR
-    Agent["AIAgent (每实例隔离)"] --> Factory["ClientFactory"]
-    Factory --> OAI["OpenAIClient (Chat / Responses)"]
-    Factory --> ANT["AnthropicClient (Messages)"]
-    Factory --> GGL["GoogleGenAIClient (GenAI)"]
-    OAI --> HTTP["httpx.Client (TLS/mTLS + 同源重定向防护 + Sentinel 剥离)"]
-    ANT --> HTTP
-    GGL --> HTTP
-    HTTP --> GW["企业 LLM Gateway (统一鉴权/限流/审计)"]
-    GW --> Up1["OpenAI / Azure"]
-    GW --> Up2["Anthropic / Bedrock / Vertex"]
-    GW --> Up3["Google Gemini"]
-```
-
-### 2.1 自定义网关路由、版本、请求头与 `extra_body`
-
-通过 `ProviderConfig` 的显式字段即可完成所有企业网关定制，无需任何环境变量：
+以下示例只构造字典。模型名称用于展示 SDK 的本地分支，实际可用性以接入端点为准。
 
 ```python
-from hermes_core import ApiMode, ProviderConfig, create_llm_client
+from hermes_core import AnthropicClient, GoogleGenAIClient, OpenAIClient
 
-# 1. OpenAI Responses API 经由企业网关（通过 extra_body 透传服务等级或租户路由字段）
-openai_cfg = ProviderConfig(
-    api_mode=ApiMode.RESPONSES,
-    model="gpt-5",
-    base_url="https://llm-gateway.corp.internal/openai/v1",
-    api_key="gw-key-from-kms",
-    default_headers={"X-Tenant-Id": "finops", "X-App-Id": "hermes-worker"},
-    extra_body={"service_tier": "priority"},
-    reasoning_effort="medium",
-    request_timeout=120.0,
-    stream_stale_timeout=180.0,
-)
+messages = [
+    {"role": "system", "content": "仅查询指定订单。"},
+    {"role": "user", "content": "查询订单 001"},
+]
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "order_lookup",
+        "description": "按编号查订单",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "required": ["order_id"],
+        },
+    },
+}]
+choice = {"type": "function", "function": {"name": "order_lookup"}}
+options = {"tools": tools, "tool_choice": choice}
 
-# 2. Anthropic Messages API 经由企业网关（末尾 /v1 会自动规范化，避免重复拼接 /v1/v1/messages）
-anthropic_cfg = ProviderConfig(
-    api_mode=ApiMode.ANTHROPIC,
-    model="claude-sonnet-4-6",
-    base_url="https://llm-gateway.corp.internal/anthropic",
-    api_key="gw-anth-key",
-    default_headers={"X-Tenant-Id": "finops"},
-    reasoning_effort="high",
-)
+with OpenAIClient(model="gpt-5") as chat:
+    payload = chat.build_chat_request_kwargs(messages, **options)
+    assert payload["tool_choice"] == choice
 
-# 3. Google GenAI SDK 经由企业网关（支持显式 api_version）
-google_cfg = ProviderConfig(
-    api_mode=ApiMode.GOOGLE_GENAI,
-    model="gemini-2.5-pro",
-    base_url="https://llm-gateway.corp.internal/gemini",
-    api_version="v1beta",
-    api_key="gw-gemini-key",
-    default_headers={"X-Tenant-Id": "finops"},
-    reasoning_effort="medium",
-)
+with OpenAIClient(model="gpt-5", api_mode="responses") as responses:
+    payload = responses.build_responses_request_kwargs(messages, **options)
+    assert payload["store"] is False
+    assert payload["tool_choice"] == {"type": "function", "name": "order_lookup"}
+    assert payload["instructions"] == messages[0]["content"]
 
-client = create_llm_client(google_cfg)
+with AnthropicClient(model="claude-sonnet-4-6") as claude:
+    payload = claude.build_request_kwargs(messages, **options)
+    assert payload["tool_choice"] == {"type": "tool", "name": "order_lookup"}
+
+with GoogleGenAIClient(model="gemini-2.5-flash") as gemini:
+    model, contents, config = gemini.build_request_payload(messages, **options)
+    policy = config["tool_config"]["function_calling_config"]
+    assert policy == {"mode": "ANY", "allowed_function_names": ["order_lookup"]}
 ```
 
-### 2.2 纯自定义 Header 网关鉴权（`api_key=None`）与零环境变量泄漏机制
+声明由 [ClientFactory](../hermes_core/providers/client_factory.py) 选择的适配器转换。需要接入可执行的工具处理器时，参考[工具注册与返回值](./tools-and-mcp.md)。
 
-许多企业网关仅接受内部 JWT / OIDC Token（如 `Authorization: Bearer <corp-jwt>` 或 `X-Gateway-Token: <token>`），不接受上游模型商格式的 `api_key`。如果直接把 `api_key=None` 传给原生厂商 SDK，会产生严重安全隐患：
+## 2. 配置网关和认证
 
-- `openai.OpenAI` 会静默读取宿主机的 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_ORG_ID`、`OPENAI_PROJECT_ID`。
-- `anthropic.Anthropic` 会静默读取 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`；若仅在 `default_headers` 中用 `Omit()` 屏蔽 `X-Api-Key`，还会触发 `anthropic>=0.125` 内部 `_validate_headers` 抛出 `TypeError`。
-- `google.genai.Client` 会静默读取 `GOOGLE_API_KEY`、`GEMINI_API_KEY` 或回退到 GCP ADC。
-
-`hermes-core` 在全部三个原生 SDK 适配器中实施了 **零环境变量泄漏 + 哨兵请求头剥离** 防护：
-
-1. **显式固定 `base_url` 与非空哨兵凭证**：始终向底层 SDK 传入显式 `base_url` 与内部哨兵字符串（`hermes-gateway-injected-auth`），且 Google GenAI 始终强制 `vertexai=False`，彻底阻断所有隐式 `os.environ` 嗅探与 ADC 回退。
-2. **屏蔽隐式组织/项目头**：OpenAI 适配器自动通过 `openai.Omit()` 屏蔽 `OpenAI-Organization` 与 `OpenAI-Project`（除非调用方在 `default_headers` 中显式指定）；Anthropic 在使用 `api_key` 或 `auth_token` 时自动 `Omit()` 另一侧鉴权头。
-3. **`httpx` 请求钩子无痕剥离哨兵头**：当 `api_key=None` 时，三个适配器均会幂等地向 `httpx.Client.event_hooks["request"]`（**无论是内部创建的 `owned_http` 还是调用方外部注入的 `http_client`**）挂载哨兵剥离钩子，在 HTTP 报文发往网关前精确删除值为哨兵的 `Authorization` / `x-api-key` / `x-goog-api-key`，线上只发送调用方的企业网关 Header。
-
-```python
-from hermes_core import ApiMode, ProviderConfig, create_llm_client
-
-# 网关仅认企业内部 Token，不传任何上游 api_key
-gateway_only_cfg = ProviderConfig(
-    api_mode=ApiMode.ANTHROPIC,
-    model="claude-sonnet-4-6",
-    base_url="https://llm-gateway.corp.internal/anthropic",
-    api_key=None,
-    default_headers={"X-Gateway-Token": "corp-oidc-jwt-from-kms"},
-)
-# 即使宿主机存在 ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL，也绝不会被读取或发送
-client = create_llm_client(gateway_only_cfg)
-```
-
-### 2.3 企业级 TLS、私有 CA 与双向认证（mTLS）
-
-`hermes-core` 的所有 HTTP 客户端均通过 `build_httpx_client(...)` 构建，严格遵循 **每客户端独立 `ssl.SSLContext`** 原则（绝不修改全局 `ssl` 模块，绝不读取 `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`）：
-
-- **`ssl_verify=True`（默认）**：优先使用 `truststore.SSLContext`，自动信任操作系统 / 企业 MDM 下发的根证书（macOS Keychain / Windows Cert Store / Linux 系统证书库）；容器内无根证书时安全回退至 `certifi`。
-- **`ssl_verify="/path/to/corp-ca.pem"`**：传入私有 CA PEM 路径字符串，**完全替换**系统根信任库（仅信任该私有 CA，防止中间人降级）。
-- **`client_cert=("/path/to/client.crt", "/path/to/client.key")`（或单文件合并 PEM 字符串）**：启用企业 mTLS 双向证书认证。
-- **同源重定向防护（`make_same_origin_redirect_hook`）**：默认挂载于每个 `httpx.Client`，拒绝任何跨 `(scheme, host, port)` 的 307/308 重定向并抛出 `RedirectRefusedError`，防止鉴权 Header（`x-api-key`、`Authorization`、自定义网关头）在重定向时被泄露至第三方域名。
-
-```python
-from hermes_core import ApiMode, ProviderConfig
-
-mtls_provider = ProviderConfig(
-    api_mode=ApiMode.CHAT_COMPLETIONS,
-    model="gpt-4.1",
-    base_url="https://secure-ai.corp.internal/v1",
-    api_key="kms-runtime-secret",
-    ssl_verify="/etc/certs/corp-root-ca.pem",
-    client_cert=("/etc/certs/worker.crt", "/etc/certs/worker.key"),
-)
-```
-
----
-
-## 3. 四大协议深度机制
-
-### 3.1 OpenAI Chat Completions vs 无状态 Responses API
-
-`OpenAIClient`（`hermes_core/providers/openai_client.py`）同时覆盖 `ApiMode.CHAT_COMPLETIONS` 与 `ApiMode.RESPONSES`：
-
-- **Chat Completions 硬化细节**：
-  - **线缆净化（`sanitize_chat_messages`）**：深拷贝消息，绝不修改调用方原始历史；自动剥离持久化与跨协议 sidecar 字段（`anthropic_content_blocks`、`google_content_parts`、`codex_reasoning_items`、`codex_message_items`、`_` 内部键）以及 `role="tool"` 上的 `name` 字段；对无工具或 `tool_choice="none"` 的请求，通过 `tool_history_for_request` 将历史工具调用平滑降级为 `assistant` 文本并合并相邻助手消息，避免工具输出伪装成用户指令。
-  - **Token 上限字段自适应**：第一方 `o1` / `o3` / `o4` / `gpt-5` 自动映射为 `max_completion_tokens`，其余模型及第三方兼容网关保持 `max_tokens`。
-  - **流式鲁棒性**：默认注入 `stream_options={"include_usage": True}`，若兼容网关返回 400/422 拒绝 `stream_options`，自动无感重试一次；流式工具调用参数支持不完整 JSON 自动修复（`repair_tool_call_arguments_with_flag`）；SSE 内嵌 `error` 帧立即转为 `ProviderStreamError`；空工具名在 `coerce_tool_name` 之前即被过滤；支持 `refusal` -> `finish_reason="content_filter"` 以及流中 `is_interrupted()` 及时中断。
-- **Stateless Responses API 硬化细节**：
-  - **严格无状态 `store=False`**：绝不在 OpenAI 服务端留存企业对话状态，完整多轮历史由调用方 `SessionStore` 托管。
-  - **Call ID 规范化（`_WireCallIds`）**：保证所有 `call_id` 唯一且不超过 64 字符，通过确定性 SHA-256 截断并维持 `function_call` 与 `function_call_output` 的 FIFO 精确配对。
-  - **加密推理状态安全回放**：带 `encrypted_content` 的推理项会打上 `_issuer_kind` 与 `_issuer_model` 溯源标签并保存在 `codex_reasoning_items`；只有当当前路由与模型匹配时才回放。若推理项因切换模型而被丢弃，同步剥离 `codex_message_items` 与 `function_call` 上关联的 `id`（`msg_*` / `fc_*`），避免服务端 400 校验错误。
-  - **SSE 完整事件装配（`_ResponsesStreamAssembler`）**：将 `commentary`/`analysis` 阶段文本及 `reasoning_summary_text` 路由至 `on_thinking_delta`；当终态 `response.completed` 省略 `output` 时，自动回退使用流式累积的 `_fc_by_item_id` 工具调用列表，绝不静默丢单。
-
-### 3.2 Anthropic Messages API
-
-`AnthropicClient`（`hermes_core/providers/anthropic_adapter.py`）完整保留了生产级 Claude 协议特性：
-
-- **自适应与手动扩展思考（`resolve_anthropic_thinking`）**：
-  - **Claude 4.6 / 4.7+ 自适应思考**：未指定 `budget_tokens` 时自动下发 `thinking={"type": "adaptive", "display": "summarized"}` 与 `output_config={"effort": ...}`（`xhigh` 在 4.6 上自动回退为 `max`）。
-  - **Claude 3.7 – 4.5 手动预算思考**：按 `effort` 映射 `budget_tokens`（2048 ~ 32768），并自动抬高 `max_tokens >= budget_tokens + 1024`。
-  - **采样参数自动防冲突**：手动思考强制 `temperature=1` 且剥离 `top_p`/`top_k`；自适应思考及 Opus 4.7+ 自动从顶层及 `extra_body` 中剥离 `temperature`、`top_p`、`top_k`，避免 400 报错。
-- **4 断点写时复制 Prompt Caching（`apply_anthropic_prompt_caching`）**：
-  - 先递归清除请求副本中旧的 `cache_control`（包括嵌套在 `tool_result["content"]` 列表内的缓存标记），避免超过 Anthropic 4 断点硬上限。
-  - 支持将 `system` 按 `static_system_prefix` 拆分为静态前缀 + 动态后缀双断点，再依次为 `tools[-1]` 与最近非空白/非思考消息加点；自动跳过单轮无工具请求（避免为一次性短请求支付缓存写入溢价）。
-  - 自动执行空白文本清洗（`_scrub_blank_text_blocks`，孤立 `cache_control` 迁移至合法兄弟块）与尾随助手轮补全（`pad_trailing_assistant`），并对历史多图执行尺寸/字节预算阶梯淘汰（`evict_excess_anthropic_images`，保护最新用户轮图片）。
-- **思维签名自愈与位置对齐**：
-  - 每实例线程安全 `RejectedThinkingTracker` 追踪被上游拒绝的思维签名；若上游返回 HTTP 400 签名校验失败，自动标记该路由指纹并以 `disable_thinking=True` 自动执行一次无感自愈重试。
-  - 对经循环去重后的重复 `tool_use` ID 采用按位对齐，防止工具参数错位；流式层通过 `_UsageNormalizingStream` 清洗中途 `usage: null` 字段、强制 `message_stop` 完整性校验，并在网关不支持流式时自动回退至非流式 `messages.create()`。
-
-### 3.3 Google GenAI SDK（`ApiMode.GOOGLE_GENAI`）
-
-`GoogleGenAIClient`（`hermes_core/providers/google_genai_adapter.py`）直接基于官方 `google-genai` SDK 构建：
-
-- **网关 `HttpOptions` 精确透传**：将 `base_url`、`api_version`、`default_headers`、毫秒级 `timeout`（`int(timeout * 1000)`）以及硬化后的 `httpx_client` 注入 `types.HttpOptions`，完整支持企业反向代理与 TLS 配置。
-- **双代模型思考配置（`resolve_google_thinking_config`）**：
-  - **Gemini 2.5 系列**：映射为 `ThinkingConfig(include_thoughts=True, thinking_budget=...)`。
-  - **Gemini 3+ 系列**：映射为 `ThinkingConfig(include_thoughts=True, thinking_level="MINIMAL" | "LOW" | "MEDIUM" | "HIGH")`。
-- **`thought_signature` 跨持久化无损回放**：Gemini 返回的二进制 `thought_signature` 在 `normalize_google_genai_response` 中编码为 JSON 可序列化的 base64 结构保存在 `assistant["google_content_parts"]` 中，可安全落盘到 SQLite / PostgreSQL，并在下一轮请求中无损还原为 `types.Part(thought_signature=bytes)`，彻底解决多轮工具调用中的签名丢失错误。
-- **Schema 与多模态转换**：自动移除 Gemini 不支持的 JSON Schema 键（`$schema`、`$defs`、`additionalProperties`、`default`、`title` 等）并将可空联合类型折叠为 `nullable: True`；支持 `data:image/...;base64,...` 直接转为 `Part.from_bytes`；通过 `UsageInfo.from_google_genai` 完整记录 `cached_content_token_count` 与 `thoughts_token_count`。
-
----
-
-## 4. 容错分类、故障转移、辅助路由与自定义扩展
-
-### 4.1 `ErrorClassifier` 错误分类与恢复策略
-
-`ErrorClassifier`（`hermes_core/providers/error_classifier.py`）统一解析 OpenAI、Anthropic、Google GenAI `APIError`、`httpx` 传输异常以及流式协议异常，输出结构化的 `ClassifiedError`：
-
-| `FailoverReason` | 典型触发条件 | `retryable` | `should_compress` | `should_fallback` | 处理动作 |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `rate_limit` | HTTP 429（非永久配额耗尽） | 是 | 否 | 是 | 解析 `Retry-After` / 消息重置时间后退避重试，耗尽后切备选路由 |
-| `overloaded` / `server_error` | HTTP 500 / 502 / 503 / 504 / 529 | 是 | 否 | 是 | 指数退避重试 + 故障转移 |
-| `timeout` / `stream_stall` | 请求超时 / 流静默超 `stream_stale_timeout` | 是 | 否 | 是 | 中断重连或切换备选模型 |
-| `context_overflow` / `payload_too_large` | HTTP 413 / 400 token 超窗 | 否 | **是** | 否 | 自动触发上下文压缩，并解析错误中的真实上限收紧预算 |
-| `billing` | HTTP 402 / Google 429 `Quota exceeded` | 否 | 否 | **是** | 立即故障转移至 `fallback_providers` |
-| `auth` / `auth_permanent` | HTTP 401 / 403 | 否 | 否 | 是 | 标记凭证失效，切换备选路由或抛出明确错误 |
-| `model_not_found` | HTTP 404 / 模型不存在或下线 | 否 | 否 | **是** | 切换备选路由 |
-| `role_alternation` / `thinking_signature` / `invalid_encrypted_content` | 角色交替校验、思维签名或加密推理项被拒 | 否 | 否 | 否 | 自动触发单次消息修复 / 剥离失效推理块重试 |
-| `grammar_schema_error` / `reasoning_configuration` | 工具 Schema 语法或推理参数不兼容 | 否 | 否 | 否 | 降级参数/上报明确错误 |
-| `content_policy_blocked` | 安全策略拦截 / 敏感内容拒答 | 否 | 否 | 否 | 不盲目重试，向调用方清晰反馈 |
-
-```python
-from hermes_core.providers import ErrorClassifier, FailoverReason
-
-classifier = ErrorClassifier()
-classified = classifier.classify(
-    RuntimeError("HTTP 429 Too Many Requests: Retry-After 12"),
-    provider="openai",
-    model="gpt-5",
-)
-if classified.reason is FailoverReason.rate_limit:
-    delay = classified.retry_after_seconds or 5.0
-```
-
-### 4.2 有序故障转移链（`fallback_providers`）与辅助模型路由（`AuxiliaryClient`）
-
-```mermaid
-flowchart TD
-    Req["Turn API 请求"] --> Primary["主路由 AgentConfig.provider"]
-    Primary -->|"成功"| Done["返回 LLMResponse"]
-    Primary -->|"异常"| Clf["ErrorClassifier.classify"]
-    Clf -->|"context_overflow"| Compress["ContextEngine 压缩上下文"] --> Primary
-    Clf -->|"rate_limit / 5xx (未达 max_retries)"| Retry["退避重试 (遵循 Retry-After)"] --> Primary
-    Clf -->|"billing / auth / 重试耗尽"| FB["按序遍历 fallback_providers"]
-    FB -->|"全部失败"| Err["抛出最终异常并发送 EventType.ERROR"]
-```
-
-除主对话模型与备选链外，`AIAgent` 内部的轻量辅助任务由 `AuxiliaryClient` 统一按任务名路由，调用 `AgentConfig.resolve_auxiliary_provider(task)` 的解析顺序为：
-
-1. `auxiliary_providers[task]`（支持双向别名：`"smart_approval"` <-> `"approval"`，`"curator"` <-> `"skill_curator"`，以及 `"compression"`）
-2. `auxiliary_providers["default"]`
-3. 主路由 `AgentConfig.provider`
-
-> **Hook 严格隔离**：辅助调用仅触发 `pre_auxiliary_call` / `post_auxiliary_call`，**绝不触发**主对话轮次的 `pre_llm_call` / `post_llm_call`，便于计费与审计系统精准区分主任务成本与后台压缩/审批/蒸馏成本。
+宿主读取密钥，并将所选路由的参数传给 SDK。`ProviderConfig` 将 `api_key` 与 `default_headers` 排除在默认 `repr` 之外。`extra_body` 和地址可能直接出现在日志中，请避免把凭据放进这些字段。
 
 ```python
 from hermes_core import AgentConfig, ApiMode, ProviderConfig
 
-config = AgentConfig(
-    provider=ProviderConfig(
+
+def gateway_config(gateway_token: str) -> AgentConfig:
+    headers = {"Authorization": f"Bearer {gateway_token}", "X-Tenant-Id": "team-a"}
+    primary = ProviderConfig(
+        api_mode=ApiMode.RESPONSES,
+        model="orders-primary",
+        base_url="https://gateway.example.invalid/openai/v1",
+        default_headers=headers,
+        context_length=64_000,
+        max_output_tokens=4_096,
+        request_timeout=90,
+        stream_stale_timeout=150,
+        max_retries=1,
+    )
+    backup = ProviderConfig(
         api_mode=ApiMode.ANTHROPIC,
-        model="claude-sonnet-4-6",
-        api_key="key-primary",
-    ),
-    fallback_providers=(
-        ProviderConfig(
-            api_mode=ApiMode.GOOGLE_GENAI,
-            model="gemini-2.5-pro",
-            api_key="key-fallback-1",
-        ),
-        ProviderConfig(
-            api_mode=ApiMode.RESPONSES,
-            model="gpt-5",
-            api_key="key-fallback-2",
-        ),
-    ),
-    auxiliary_providers={
-        "default": ProviderConfig(
-            api_mode=ApiMode.CHAT_COMPLETIONS,
-            model="gpt-4o-mini",
-            api_key="key-aux",
-        ),
-        "smart_approval": ProviderConfig(
-            api_mode=ApiMode.GOOGLE_GENAI,
-            model="gemini-2.5-flash",
-            api_key="key-fast-judge",
-        ),
-    },
-)
+        model="orders-backup",
+        base_url="https://gateway.example.invalid/anthropic",
+        default_headers=headers,
+        context_length=32_000,
+        max_output_tokens=4_096,
+        max_retries=0,
+    )
+    return AgentConfig(provider=primary, fallback_providers=(backup,), enabled_toolsets=())
+
+
+cfg = gateway_config("offline-example")
+cfg.provider.validate()
+assert cfg.fallback_providers[0].context_length == 32_000
 ```
 
-### 4.3 离线模型元数据注册表（`ModelMetadataRegistry`）
+### 请求头、地址和扩展参数
 
-`ModelMetadataRegistry` 完全离线运行（零网络拉取、零磁盘缓存），内置主流 OpenAI / Anthropic / Google 模型的上下文窗口与输出上限，并支持按实例注入企业私有微调模型的覆盖配置与 CJK 感知 Token 粗估：
+| 需要 | 配置方式 |
+| --- | --- |
+| 厂商密钥 | 传入 `api_key`。企业网关若只接受自定义请求头，可留 `api_key=None` 并设置 `default_headers` |
+| 路由地址 | OpenAI 传 SDK 基础地址，通常包含版本路径。Anthropic 适配器会去掉尾部 `/v1`，由 SDK 拼接 `/v1/messages` |
+| Google API 版本 | 传 `api_version` 给 Google GenAI 的 `HttpOptions`。其他三个协议的默认工厂不会使用此字段。Google 客户端固定传 `vertexai=False` |
+| 附加参数 | OpenAI 和 Anthropic 接受 `extra_body`，同名的单次请求值优先。Gemini 以这些字段补充 `GenerateContentConfig`，已构造的字段优先，未知字段可能在本地校验时失败 |
+| 自定义路由身份 | 向 `create_llm_client(route, provider_name=...)` 或具体客户端传入名称。多个逻辑路由共用同一地址和模型时，建议分配不同的 `provider_name` |
+
+仅用网关头鉴权时，适配器给底层 SDK 提供占位凭证，并在 HTTP 请求阶段移除对应的占位值。OpenAI 在 SDK 支持 `Omit` 时会屏蔽未配置的组织与项目头。第三方 SDK 和宿主提供的 HTTP 客户端有各自的默认配置，升级依赖后建议复核最终请求。
+
+下面用 `httpx.MockTransport` 截获实际 SDK 序列化后的请求，检查地址、请求头及 JSON。只使用示例值，不连接外部服务。
 
 ```python
-from hermes_core.providers import ModelMetadata, ModelMetadataRegistry, estimate_tokens_rough
+import json
+import httpx
+from hermes_core import ApiMode, ProviderConfig, create_llm_client
+
+route = ProviderConfig(
+    api_mode=ApiMode.RESPONSES,
+    model="gateway-model",
+    base_url="https://gateway.example.invalid/v1",
+    default_headers={"X-Gateway-Token": "fixture"},
+    extra_body={"service_tier": "priority"},
+)
+seen = []
+
+
+def capture(request):
+    seen.append(request)
+    return httpx.Response(200, json={
+        "id": "resp_demo",
+        "object": "response",
+        "model": "gateway-model",
+        "status": "completed",
+        "output": [{
+            "type": "message", "role": "assistant", "id": "msg_demo", "status": "completed",
+            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+        }],
+        "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+    })
+
+
+with httpx.Client(transport=httpx.MockTransport(capture)) as http:
+    with create_llm_client(route, http_client=http) as client:
+        result = client.complete([{"role": "user", "content": "ping"}], stream=False)
+
+assert result.content == "ok" and result.usage.total_tokens == 6
+assert len(seen) == 1 and seen[0].url.path == "/v1/responses"
+assert seen[0].headers["X-Gateway-Token"] == "fixture"
+assert "authorization" not in seen[0].headers
+body = json.loads(seen[0].content)
+assert body["store"] is False and body["service_tier"] == "priority"
+```
+
+### TLS、私有 CA 与超时
+
+适配器自行创建 HTTP 客户端时，[build_httpx_client](../hermes_core/providers/base.py) 配置 TLS 上下文和同源检查。跟随重定向时会核对协议、主机与端口。跨源请求触发 `RedirectRefusedError`。传入自定义 `http_client` 时，宿主负责其 TLS、超时和重定向策略。
+
+- `ssl_verify=True` 为默认值。[TLS 构造器](../hermes_core/runtime/ssl_verify.py) 优先使用 `truststore`，初始化失败时尝试标准库和可用的 `certifi` 证书。
+- `ssl_verify="/etc/certs/company-ca.pem"` 使用指定 CA 文件构造独立的信任库。`client_cert` 接受合并的 PEM 路径或 `("/etc/certs/client.crt", "/etc/certs/client.key")`，用于双向认证。
+- `request_timeout` 默认为 120 秒，传给 SDK 的 HTTP 请求。Gemini 转为毫秒并设置 1,000 毫秒下限。`stream_stale_timeout` 默认为 180 秒，某些模型和推理强度会抬高阈值。适配器在收到下一个事件时检查间隔，完全静默期间还依赖底层读取超时。若需限制整个回合时长，应由宿主另行管理。
+
+## 3. 消息、工具与历史回放
+
+`LLMResponse` 提供正文、工具调用、结束原因、用量、模型名、响应标识和协议专用数据。自行保存历史时，调用 `response.to_assistant_message()` 并保留工具结果对应的 `tool_call_id`。只保存正文会丢失工具调用和部分协议需要的回放信息。
+
+```mermaid
+flowchart LR
+    History["会话历史"] --> Copy["出站副本"]
+    Copy --> Request["协议适配器"]
+    Request --> Response["LLMResponse"]
+    Response -->|工具调用| Dispatch["执行并按 ID 回填结果"]
+    Dispatch --> History
+    Response -->|正常文本| Final["回合结果"]
+    Response -->|长度耗尽| Continue["预算内续写"]
+    Continue --> Copy
+```
+
+内置适配器对不符合 `[A-Za-z0-9_-]{1,64}` 的工具名生成确定性别名。每次请求检查名称冲突，收到工具调用后还原注册名。模型新生成的工具参数必须能解析为完整 JSON 对象。历史修复辅助函数只处理已有消息，不会替新调用补齐截断参数。
+
+工具结果带有多模态标记时，回合会还原 `content` 块。Responses 将支持的图像转成 `input_image`，Anthropic 放入 `tool_result`，Gemini 将图片与 `function_response` 放在同一用户轮。Chat 工具消息仅保留文本和省略提示。没有工具声明或 `tool_choice="none"` 时，相关历史调用与结果会转换成助手文本，非文本部分用占位说明表示。
+
+### OpenAI Chat Completions
+
+- [Chat 适配器](../hermes_core/providers/openai_client.py) 过滤显示字段、时间戳、`token_count`、`metadata`、跨协议回放字段以及工具结果上的 `name`。默认端点和 `api.openai.com` 还会过滤助手历史中的推理字段。
+- 显式指定输出上限后，第一方地址的 `o1`、`o3`、`o4`、`gpt-5` 前缀模型使用 `max_completion_tokens`，其他情况使用 `max_tokens`。未指定上限时，Chat 请求可省略该字段。
+- 默认流式请求带 `stream_options={"include_usage": True}`。网关返回 400 或 422 且明确提到该字段时，适配器会移除字段重试一次。流缺少 `finish_reason` 时按断流处理。长度耗尽的工具调用不会执行。
+
+### OpenAI Responses
+
+- 系统消息和开发者消息合并到 `instructions`，用户消息与调用项进入 `input`。默认发送 `store=False`，需要多轮对话时由宿主保留会话历史。
+- `_WireCallIds` 将调用 ID 限制为 64 个字符，按出现顺序匹配 `function_call` 和 `function_call_output`。`call_id` 用于配对，原生输出项的 `id` 用于回放。
+- 启用推理强度后，适配器发送 `reasoning` 并请求 `reasoning.encrypted_content`。回放数据带提供方、端点及请求模型信息。自定义端点以地址摘要参与匹配。更换端点或模型后，适配器跳过不兼容推理项及关联条目 ID，保留正常消息和工具配对。
+- 请求确实带有加密推理项且服务返回 `invalid_encrypted_content` 时，客户端在出站副本中移除这些项及关联 ID，额外尝试一次。再次拒绝时回合不会按普通瞬时错误重发。原历史不变，后续独立请求仍可能尝试回放原数据。
+- `commentary` 和 `analysis` 阶段的结构化文本计入过程说明。`response.completed` 省略 `output` 时，适配器尝试从已收事件恢复文本和完整函数调用。明确标记 `incomplete` 或仍处于 `in_progress` 的调用会被拒绝。
+- `status=failed` 或 `cancelled` 会通过 `ProviderStreamError` 传给错误分类器，非流式同样适用。`response.incomplete` 的 `max_output_tokens` 归一为 `length`。回合仅在有可续写文本和剩余预算时继续，最多追加 4 次。最终仍被截断时返回 `completed=False`。
+
+### Anthropic Messages
+
+[Anthropic 适配器](../hermes_core/providers/anthropic_adapter.py) 合并相邻同角色消息，校正 `tool_use` 与 `tool_result` 的配对，将工具结果放在对应用户轮的文本之前。思考模式下若最后是助手消息，会按需追加提示。启用图像淘汰时，优先移除较早的图片以控制数量和字节预算。
+
+| 设置或事件 | 本地处理 |
+| --- | --- |
+| 模型名带发布日期 | 去掉八位日期再解析版本，`claude-sonnet-4-20250514` 与 `claude-sonnet-4` 采用同一版本判断 |
+| 指定推理强度 | 对满足本地版本条件的模型使用 `adaptive` 和 `output_config.effort`。显式指定 `budget_tokens` 时走手动模式，早期 Haiku 等例外由适配器判断 |
+| 手动模式 | 预算最低 1,024。`low`、`medium`、`high` 分别映射为 2,048、8,192、16,384。`max_tokens` 最低会提高到思考预算加 1,024，`temperature` 设为 1 |
+| 自适应模式 | 省略冲突采样参数。适配器也会清理 `extra_body` 中冲突的 `temperature`、`top_p`、`top_k` |
+| 签名被拒 | 识别到对应的 400 错误后，由当前客户端记录被拒的历史思考块。命中可标记的块时，关闭思考并重试一次 |
+| 流结束 | 需要 `message_stop`。若网关在开启流时明确报告不支持流式请求，可回退至一次非流式调用 |
+
+### Google GenAI
+
+[Google 适配器](../hermes_core/providers/google_genai_adapter.py) 将用户与工具结果归到 `user`，助手消息归到 `model`，连续同角色消息合并。函数结果根据前一调用的 ID 恢复名称。二进制 `thought_signature` 编码为 Base64，保存在 `google_content_parts` 中，下一轮还原为 SDK 字节字段。
+
+- 配置 `reasoning_effort` 时，Gemini 2.5 使用 `thinking_budget`，识别为 Gemini 3 及以上的模型使用 `thinking_level`。明确的非负 `budget_tokens` 优先于强度映射。关闭思考时发送零预算。
+- 工具参数先解析文档内的 `$ref`，再移除 `$defs`、`additionalProperties` 等字段。外部、循环或不存在的引用会产生带工具名和字段路径的错误，不会联网下载 Schema。
+- `SAFETY` 等明确拦截会归一为 `content_filter`。即使正文为空，回合也不会按空流重发。原始终止原因位于 `LLMResponse.provider_data["google_finish_reason"]`。
+
+### 提示缓存
+
+`ProviderConfig.prompt_caching` 默认开启。主回合会识别无工具、无助手或工具历史、至多一条用户消息且无显式缓存标记的单次请求，跳过本次主动设置缓存。实际命中与费用由服务端决定。
+
+| 协议 | 请求处理 |
+| --- | --- |
+| Chat | 只在第一方地址自动将 `prompt_cache_key` 放入 `extra_body` |
+| Responses | 将 `prompt_cache_key` 放到顶层。与 Chat 共用键生成逻辑，使用请求模型和会话 ID，无会话 ID 时尝试稳定系统前缀 |
+| Anthropic | 清理请求副本上已有的缓存标记，再为系统前缀、工具和近期消息分配最多 4 个 `cache_control` 断点。主回合采用 5 分钟策略，直接调用适配器可传 `cache_ttl="1h"` |
+| Gemini | 当前适配器记录服务端返回的缓存用量，不会因 `prompt_caching=True` 自行创建显式缓存 |
+
+## 4. 故障转移、事件与用量
+
+[同步回合](../hermes_core/agent/loop.py)和[异步回合](../hermes_core/agent/async_loop.py)都从 `AgentConfig.provider` 开始。失败时根据 [classify_api_error](../hermes_core/providers/error_classifier.py) 决定修复、重试或顺序切换 `fallback_providers`。成功切换后，本轮后续步骤沿用该路由。下一轮回到主路由，并同步上下文引擎的模型和窗口。
+
+`max_retries` 默认 3，针对单条路由上的普通重试。值为 0 可关闭此类重试。协议兼容尝试、超窗恢复、角色修复和文本续写另有条件，因此 `TurnResult.api_calls` 不能直接充当 HTTP 计数器。
+
+| 错误或状态 | 常见处理 |
+| --- | --- |
+| `rate_limit`、`overloaded`、`server_error`、`timeout`、`stream_stall` | 依据 `Retry-After` 等提示或抖动退避重试，预算耗尽后尝试下一条路由 |
+| `incomplete_response` | 断流、无效返回或未完成工具调用。按预算恢复，不派发残缺调用 |
+| `billing`、`auth`、`auth_permanent`、`model_not_found` | 有备用模型时可直接切换。凭据轮换需由宿主实现 |
+| `context_overflow`、`payload_too_large` | 尝试从服务错误中解析窗口并触发压缩，每轮迭代在每条路由上最多做 2 次此类恢复 |
+| 输出上限超出剩余空间 | 可解析的余量至少为 256 且还有尝试次数时，收紧输出上限后再发。余量太小或无法确定时尝试压缩 |
+| `role_alternation` | 尝试一次角色和工具配对修复。之后仍失败时按分类和剩余预算处理 |
+| `grammar_schema_error`、`reasoning_configuration`、`invalid_encrypted_content`、`cancelled` | 不按通用瞬时错误重试，检查配置或读取服务给出的原因 |
+| `content_filter`、`length`、`incomplete` | 属于模型终止原因。未恢复成完整文本时检查 `failure_reason` 和 `final_response` |
+
+### 跟踪请求与费用
+
+- 流事件中的 `attempt_id` 区分同一迭代的不同请求尝试。已输出文本或思考增量后，回合重新尝试时会先发 `STATUS`，其中 `data["phase"] == "stream_reset"`。消费端应只清除失败尝试的临时显示，保留已经完成的步骤。
+- 每次主模型返回可归一化响应后，检查 `USAGE` 的 `usage`、`data["model"]` 和 `data["route_index"]`。索引 0 对应主路由。按单次响应归集可区分同一轮中的不同模型。成功回合的 `post_llm_call` 包含最终模型与整轮用量，不能按单一模型给整轮不同路由定价。
+- `TurnResult.usage` 是整轮统计，`agent.session_usage` 是当前实例的会话累计。回合按次尝试写入已收到的用量，后续失败或中断不会撤销已经保存的统计。若服务在异常前未返回用量，SDK 无法从错误推算账单。持久化异常请检查结果中的 `metadata`。
+- `prompt_tokens` 表示总输入，Anthropic 会把缓存读写加回 `input_tokens`。Gemini 的 `completion_tokens` 来自候选输出，`reasoning_tokens` 来自思考用量。核对总数时优先使用 `total_tokens`，避免在已含推理的协议上重复计入。
+
+```python
+from hermes_core import UsageInfo
+from hermes_core.providers import ErrorClassifier, FailoverReason
+
+usage = UsageInfo.from_anthropic({
+    "input_tokens": 100, "cache_read_input_tokens": 800,
+    "cache_creation_input_tokens": 200, "output_tokens": 20,
+})
+assert (usage.prompt_tokens, usage.total_tokens) == (1100, 1120)
+
+error = RuntimeError("Too many requests")
+error.status_code = 429
+error.headers = {"Retry-After": "12"}
+verdict = ErrorClassifier().classify(error)
+assert verdict.reason is FailoverReason.rate_limit
+assert verdict.retryable and verdict.retry_after_seconds == 12
+```
+
+`ErrorClassifier(custom_classifiers=...)` 适合宿主单独调用。当前回合直接调用模块级 `classify_api_error`，单独在 `ClientFactory` 上设置分类器不会替换回合策略。
+
+### 辅助模型
+
+`AuxiliaryClient` 为压缩、智能审批和技能整理发起独立的非流式调用。依次查找任务名、别名、`default`，最后使用主路由。支持 `smart_approval` 与 `approval`、`curator` 与 `skill_curator` 两对别名。客户端按完整的 `ProviderConfig` 比较复用条件。同一模型的 `extra_body`、推理强度或输出上限不同，会分开构建客户端。
+
+```python
+from dataclasses import replace
+from hermes_core import AgentConfig, ProviderConfig
+
+main = ProviderConfig(model="main")
+summary = ProviderConfig(model="aux", reasoning_effort="high", max_output_tokens=2048)
+curator = replace(summary, reasoning_effort="low", max_output_tokens=512)
+config = AgentConfig(
+    provider=main,
+    auxiliary_providers={"compression": summary, "skill_curator": curator},
+)
+assert config.resolve_auxiliary_provider("compression") == summary
+assert config.resolve_auxiliary_provider("curator") == curator
+assert config.resolve_auxiliary_provider("smart_approval") == main
+```
+
+辅助调用不带工具，传入 `prompt_cache=False`，使用 `pre_auxiliary_call` 和 `post_auxiliary_call`。主回合的模型钩子不覆盖这些请求。需要审计辅助用量时，单独记录 `post_auxiliary_call` 的 `task`、`model`、`usage`、`success` 和 `duration_ms`。
+
+## 5. 自定义模型与客户端
+
+### 显式覆盖窗口
+
+[模型元数据](../hermes_core/providers/metadata.py) 采用静态表和名称匹配。查不到记录时，窗口估算回退至 256,000，查询默认输出上限时回退至 16,384。它们是当前代码的估计值，真实限制应从部署配置取得。`ModelMetadataRegistry` 的改动只影响使用这个实例的查询。下面将结果显式写入路由，保证 Agent 和适配器都能取到。
+
+```python
+from hermes_core import ProviderConfig
+from hermes_core.providers import ModelMetadata, ModelMetadataRegistry, estimate_request_tokens_rough
 
 registry = ModelMetadataRegistry()
-registry.register(
-    ModelMetadata(
-        model_id="corp-fin-llm-70b",
-        context_length=128_000,
-        max_output_tokens=16_384,
-        provider="chat_completions",
-        supports_reasoning=True,
-        supports_prompt_cache=True,
-    )
+registry.register(ModelMetadata(
+    model_id="internal-qa", context_length=32_768, max_output_tokens=2_048,
+))
+route = ProviderConfig(
+    model="internal-qa",
+    context_length=registry.get_context_length("internal-qa"),
+    max_output_tokens=registry.get_max_output_tokens("internal-qa"),
 )
-ctx_len = registry.get_context_length("corp-fin-llm-70b")
-approx = estimate_tokens_rough("支持中英文混合的 Token 粗估")
+estimate = estimate_request_tokens_rough([{"role": "user", "content": "如何查订单？"}])
+assert 0 < estimate < route.context_length
 ```
 
-### 4.4 自定义 `LLMClient` 与 `ClientFactory` 扩展
+### 离线验证路由切换
 
-若企业内部使用私有 RPC（gRPC / Thrift）或需要动态轮换短期凭证，可继承 `LLMClient` 并通过 `ClientFactory.register(...)` 或 `AIAgent(..., client_factory=...)` 注入：
+`ClientFactory.register` 可为已有 `ApiMode` 替换构造器。工厂接收对应的 `ProviderConfig`、选定凭据和额外参数。示例模拟主模型第一次返回 503，备用模型完成首轮，第二轮恢复主模型。整个示例不访问网络。
 
 ```python
-from typing import Any
-from hermes_core import (
-    AgentConfig,
-    AIAgent,
-    ApiMode,
-    ClientFactory,
-    LLMClient,
-    LLMResponse,
-    ProviderConfig,
-    UsageInfo,
-)
+from hermes_core import AgentConfig, AIAgent, ApiMode, ClientFactory, EventType, LLMClient, LLMResponse, ProviderConfig
 
 
-class CorpRPCLLMClient(LLMClient):
-    """接入企业自研 RPC 推理服务的最小 LLMClient 示例。"""
+class OfflineClient(LLMClient):
+    provider_name = "fixture"
+    api_mode = "chat_completions"
 
-    def __init__(self, model: str) -> None:
-        self._model = model
+    def __init__(self, route):
+        self._model = route.model
+        self.calls = 0
 
     @property
-    def provider_name(self) -> str:
-        return "corp-rpc"
-
-    @property
-    def model(self) -> str:
+    def model(self):
         return self._model
 
-    @property
-    def api_mode(self) -> str:
-        return ApiMode.CHAT_COMPLETIONS.value
-
-    def complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> LLMResponse:
-        on_text_delta = kwargs.get("on_text_delta")
-        reply = f"Echo from {self._model} ({len(messages)} messages)"
-        if callable(on_text_delta):
-            on_text_delta(reply)
-        return LLMResponse(
-            content=reply,
-            finish_reason="stop",
-            usage=UsageInfo(prompt_tokens=32, completion_tokens=12, total_tokens=44),
-            model=self._model,
-        )
+    def complete(self, messages, **kwargs):
+        self.calls += 1
+        if self.model == "primary" and self.calls == 1:
+            error = RuntimeError("Service unavailable")
+            error.status_code = 503
+            raise error
+        return LLMResponse(content="ok", model=self.model)
 
 
 factory = ClientFactory()
-factory.register(
-    ApiMode.CHAT_COMPLETIONS,
-    lambda cfg, api_key, extra: CorpRPCLLMClient(model=cfg.model),
+factory.register(ApiMode.CHAT_COMPLETIONS, lambda route, key, extra: OfflineClient(route))
+cfg = AgentConfig(
+    provider=ProviderConfig(model="primary", context_length=32_000, max_retries=0),
+    fallback_providers=(ProviderConfig(model="backup", context_length=8_192),),
+    enabled_toolsets=(),
 )
+events = []
+with AIAgent(cfg, client_factory=factory.create, event_callback=events.append) as agent:
+    first = agent.run_conversation("第一轮")
+    assert first.completed and first.metadata["model"] == "backup"
+    assert agent.context_engine.context_length == 8_192
+    second = agent.run_conversation("第二轮")
+    assert second.completed and second.metadata["model"] == "primary"
+    assert agent.context_engine.context_length == 32_000
 
-agent = AIAgent(
-    AgentConfig(provider=ProviderConfig(model="corp-model-v1")),
-    client_factory=factory.create,
-)
+assert [e.data["route_index"] for e in events if e.type == EventType.USAGE] == [1, 0]
 ```
 
----
-
-## 下一步阅读
-
-- 需要了解全部 8 个配置数据类与运行时热更新 `reconfigure()`：请参阅 [配置与热更新指南](./configuration.md)
-- 需要了解如何将多协议能力整合进本地办公端与云端多租户平台：请参阅 [企业级 Harness 实战指南](./enterprise-harness-guide.md)
-- 需要查阅所有导出类与方法签名：请参阅 [API 参考](./api-reference.md)
+直接通过 `llm_client=...` 注入的主客户端由宿主关闭。通过 `client_factory` 创建的客户端由 Agent 管理。热更新时若宿主还要替换已注入的实例，应一并传入新的 `llm_client`。更多行为可对照[协议回归测试](../tests/test_provider_regressions.py)、[回合一致性测试](../tests/test_turn_consistency.py)和[主分支跟踪说明](./main-tracking.md)。

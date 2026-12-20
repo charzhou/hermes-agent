@@ -1,489 +1,286 @@
-# 企业级 Agent Harness 实战指南（本地办公端 + 云端多租户平台）
+# 宿主应用集成指南
 
-> 导航：[文档首页](./index.md) · [系统架构](./architecture.md) · [配置与热更新](./configuration.md) · [模型协议层](./providers.md) · [安全与审批](./security-and-approval.md) · [持久化、技能与蒸馏](./persistence-skills-curator.md) · [子智能体与终端沙箱](./subagents-and-terminals.md)
+[文档中心](./index.md) · [本地 SQLite 多进程](./local-sqlite-workers.md) · [部署蓝图](./enterprise-deployment-blueprint.md) · [main 差异](./main-tracking.md)
 
-`hermes-core` 的定位是**纯嵌入式内核（Pure DI Kernel）**：它不绑定任何 HTTP 框架、数据库运维、桌面壳或调度中心，而是将**会话编排、多协议调用、工具与 MCP 调度、审批安全、上下文压缩、子智能体委派与技能蒸馏**沉淀为可组合的 Python 3.14 运行时组件。
+宿主负责把应用中的一次请求转成一个可追踪的回合。它先验证用户和会话归属，再领取共享资源，按租户组装 `AIAgent`，最后处理回复、保存异常和外部副作用。SDK 在进程内执行回合。HTTP 服务、定时调度、授权、审计存储和消息投递都由应用实现。
 
-本文给出一套可直接落地的企业 Harness 工程蓝图，完整覆盖 **本地办公桌面端** 与 **云端多租户智能体平台** 两大核心场景。配套可离线运行的完整示例代码参见：
+## 1. 先选择会话的所有者
 
-- 本地办公端参考实现：[`examples/local_office_harness.py`](../examples/local_office_harness.py)
-- 云端多租户参考实现：[`examples/cloud_multitenant_harness.py`](../examples/cloud_multitenant_harness.py)
-
----
-
-## 1. 双场景架构全景对比
-
-| 架构维度 | 场景 A：本地办公终端（Desktop / CLI / IDE 插件） | 场景 B：云端多租户智能体（SaaS / 企业内部 AI 平台） |
-| :--- | :--- | :--- |
-| **运行形态** | 单机桌面应用（Electron / Tauri / PySide）或本地后台守护进程 | 无状态 / 有状态 Worker 集群（FastAPI / Temporal / K8s Deployment） |
-| **凭证与配置来源** | 系统钥匙串（Keychain / Credential Manager）+ 本地配置模板运行时注入 | KMS / Vault / Secret Manager 按租户动态拉取，运行时注入 `ProviderConfig` |
-| **终端执行后端** | `LocalTerminalBackend`（限定 `workspace_dir`，默认 `allow_host_home=False`） | 自定义 `TerminalBackend`（K8s Pod / Firecracker MicroVM / gVisor），`is_local=False`、`is_ephemeral_sandbox=True` |
-| **会话持久化** | 本地 `SQLiteSessionStore(db_path)`（WAL + FTS5 全文检索） | 单机多租户可用共享 `SQLiteSessionStore` + `ScopedSessionStore`；多 Pod 集群实现自定义 PostgreSQL `SessionStore` |
-| **记忆与技能** | `DirectorySkillSource`（本地可写技能目录）+ 持久化 `MemoryStore` | 按租户隔离的 DB `MemoryStore` + 只读企业公共技能库 + 租户审核制技能库 |
-| **审批策略** | `ApprovalConfig(mode="smart")` 或 `"ask"` + 桌面弹窗 `approval_handler` | 交互态 `mode="ask"` / `"smart"`（推送 IM/Web 卡片）；无人值守态 `mode="deny"` 或严格白名单 + `smart` |
-| **自动技能蒸馏** | `SkillCuratorConfig(enabled=True, auto_on_session_end=True, auto_apply=True)` | `SkillCuratorConfig(enabled=True, auto_apply=False)`（草稿入审队列，经 `CuratorReviewHandler` / 人工审批发布） |
-| **并发隔离** | 单用户多标签页：每标签页独立 `AIAgent` 实例，共享同一 `SQLiteSessionStore` | 单事件循环百级并发：每 `(tenant_id, session_id)` 独立 `AIAgent`、独立 `ToolRegistry`/`HookRegistry`/`ScopedSessionStore` |
-| **定时任务** | `APScheduler` / macOS `launchd` / Windows Task Scheduler | Temporal Schedules / K8s CronJob / Celery Beat |
-| **可观测性** | 本地结构化日志 + UI 事件流 | `HookRegistry` + `EventType.USAGE` 接入 OpenTelemetry / Prometheus / 租户计费账本 |
-
-### 1.1 本地办公桌面端拓扑
-
-```mermaid
-flowchart LR
-    UI["桌面 UI / IDE 插件 (IPC / WebSocket)"] --> Mgr["Local Session Manager"]
-    Keychain["系统钥匙串 (Keychain / DPAPI)"] -.->|"运行时注入 API Key"| Mgr
-    Mgr --> Agent["AIAgent (每标签页独立实例)"]
-    Agent --> LLM["LLMClient (企业网关 / 官方 API)"]
-    Agent --> LocalTerm["LocalTerminalBackend (workspace_dir 隔离)"]
-    Agent --> SQLite["SQLiteSessionStore (WAL + FTS5)"]
-    Agent --> Skills["DirectorySkillSource (本地可写 SKILL.md)"]
-    Agent --> Gate["ApprovalGate (smart + 弹窗回调)"]
-    Sched["本地调度器 (APScheduler / launchd)"] -->|"独立无头 Session"| Agent
-```
-
-### 1.2 云端多租户 Worker 拓扑
-
-```mermaid
-flowchart LR
-    Client["Web / 企业 IM (飞书 / 钉钉 / Slack)"] --> Ingress["API Gateway (租户鉴权 / 限流)"]
-    Ingress --> Pool["AgentSessionPool (按 tenant_id + session_id 索引)"]
-    KMS["KMS / Vault"] -.->|"运行时注入网关 Token"| Pool
-    Pool --> A1["Tenant-A AIAgent"]
-    Pool --> A2["Tenant-B AIAgent"]
-    A1 --> S1["ScopedSessionStore (tenant-a)"]
-    A2 --> S2["ScopedSessionStore (tenant-b)"]
-    S1 --> DB["共享数据库 (SQLite / PostgreSQL)"]
-    S2 --> DB
-    A1 --> K8s["K8sSandboxBackend (租户隔离 Pod / MicroVM)"]
-    A2 --> K8s
-    A1 --> GW["企业 LLM Gateway"]
-    A2 --> GW
-    A1 --> Obs["HookRegistry (OTel 链路 / 审计 / Token 账本)"]
-    A2 --> Obs
-```
-
----
-
-## 2. Session 池与冷热生命周期管理（Cold / Hot Lifecycle）
-
-企业平台最常见的反模式是把整棵 `AgentConfig`（甚至 API Key）序列化进数据库，或为每个历史会话永久常驻内存对象。推荐采用 **最小元数据持久化 + 模板动态装配 + 热池 TTL 驱逐 + 无缝冷恢复** 架构：
-
-### 2.1 四条黄金准则
-
-1. **数据库只存最小业务态**：仅持久化 `(tenant_id, session_id)`、对话消息历史（含 `SessionStore` 自动保留的 `anthropic_content_blocks` / `google_content_parts` / `codex_reasoning_items`）以及少量会话级覆写字段（如 `SessionRecord.metadata = {"model": "claude-sonnet-4-6", "approval_mode": "smart", "workspace_dir": "..."}`）。**严禁将 API Key、网关 Token 或 TLS 私钥写入数据库或 `SessionRecord.metadata`**。
-2. **模板装配 + KMS 运行时注密**：创建或冷恢复 `AIAgent` 时，由业务层的配置工厂将“租户静态模板 + 会话级覆写 + KMS 实时凭据”组装成不可变的 `AgentConfig`。
-3. **热池空闲驱逐（TTL Eviction）**：活跃会话驻留在内存 `AgentSessionPool` 中，持续享受字节稳定 System Prompt 带来的 **KV Prompt Cache 命中红利**；当某会话超过空闲阈值（例如 15 分钟）时，后台回收器调用 `await agent.aclose()`。
-   - `aclose()` 会自动触发非致命的幂等 `SkillCurator`（如已启用）、关闭该 `AIAgent` **自有**的 `LLMClient` 与沙箱资源，但**不会关闭外部共享注入的 `SQLiteSessionStore` / 数据库连接池**（由 `_owns_session_store` 标记保护）。
-4. **无缝冷恢复（Cold Hydration）**：用户再次发消息时，热池未命中则按 `(tenant_id, session_id)` 创建新 `AIAgent` 并绑定同一 `ScopedSessionStore(shared_store, tenant_id)`——`AIAgent` 自动从 `SessionStore` 加载完整历史与跨协议思维链 sidecar，继续对话无任何断层。
-
-### 2.2 生产级 `AgentSessionPool` 参考蓝图
-
-```python
-from __future__ import annotations
-
-import asyncio
-import time
-from dataclasses import dataclass, field
-from typing import Any, Callable
-
-from hermes_core import (
-    AgentConfig,
-    AIAgent,
-    ApprovalConfig,
-    ProviderConfig,
-    ScopedSessionStore,
-    SessionStore,
-    ToolRegistry,
-    register_builtin_tools,
-)
-
-
-@dataclass
-class _PoolEntry:
-    agent: AIAgent
-    last_active_at: float = field(default_factory=time.monotonic)
-
-
-class AgentSessionPool:
-    """线程/协程安全的企业多租户热会话池，支持空闲驱逐与无缝冷恢复。"""
-
-    def __init__(
-        self,
-        shared_store: SessionStore,
-        secret_resolver: Callable[[str], str],
-        *,
-        idle_ttl_seconds: float = 900.0,
-    ) -> None:
-        self._store = shared_store
-        self._secret_resolver = secret_resolver
-        self._idle_ttl = idle_ttl_seconds
-        self._entries: dict[tuple[str, str], _PoolEntry] = {}
-        self._lock = asyncio.Lock()
-
-    async def acquire(
-        self,
-        tenant_id: str,
-        session_id: str,
-        *,
-        overrides: dict[str, Any] | None = None,
-    ) -> AIAgent:
-        key = (tenant_id, session_id)
-        async with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None:
-                entry.last_active_at = time.monotonic()
-                return entry.agent
-
-            # 冷恢复：从 ScopedSessionStore 读取会话级覆写（如用户切换过的模型）
-            scoped = ScopedSessionStore(self._store, tenant_id)
-            record = scoped.get_session(session_id)
-            meta = dict(record.metadata) if record is not None else {}
-            if overrides:
-                meta.update(overrides)
-
-            # 模板装配 + KMS 运行时注密（密钥永不落盘）
-            config = AgentConfig(
-                provider=ProviderConfig(
-                    model=str(meta.get("model", "gpt-4.1")),
-                    base_url="https://llm-gateway.corp.internal/openai/v1",
-                    api_key=self._secret_resolver(tenant_id),
-                    default_headers={"X-Tenant-Id": tenant_id},
-                ),
-                session_id=session_id,
-                approval=ApprovalConfig(mode=str(meta.get("approval_mode", "smart"))),
-                metadata={"tenant_id": tenant_id, **meta},
-            )
-            registry = ToolRegistry()
-            register_builtin_tools(registry)
-
-            agent = AIAgent(
-                config,
-                tool_registry=registry,
-                session_store=scoped,
-            )
-            self._entries[key] = _PoolEntry(agent=agent)
-            return agent
-
-    async def evict_idle(self) -> list[tuple[str, str]]:
-        """定期回收空闲会话：优雅关闭自有连接并触发 SkillCurator，不关闭共享 Store。"""
-        now = time.monotonic()
-        to_close: list[tuple[tuple[str, str], AIAgent]] = []
-        async with self._lock:
-            for key, entry in list(self._entries.items()):
-                if (now - entry.last_active_at) >= self._idle_ttl:
-                    to_close.append((key, entry.agent))
-                    del self._entries[key]
-
-        for _, agent in to_close:
-            await agent.aclose()
-        return [k for k, _ in to_close]
-
-    async def close_all(self) -> None:
-        async with self._lock:
-            agents = [e.agent for e in self._entries.values()]
-            self._entries.clear()
-        await asyncio.gather(*(a.aclose() for a in agents), return_exceptions=True)
-```
-
----
-
-## 3. 定时任务（Cron）三层架构模式
-
-`hermes-core` 刻意不包含内置 cron 守护进程——在企业系统中，调度可靠性（持久化、分布式锁、重试、死信队列）应当交由专业调度层承担，而 `hermes-core` 专注执行**隔离、可控、可审计的无头智能体轮次**。
+| 部署方式 | 会话如何运行 | 宿主负责的隔离 |
+| --- | --- | --- |
+| 桌面端、IDE 或一个后台进程 | 同一会话的请求排队，独占期间可以复用一个热实例 | 钥匙串或凭证服务、可访问的文件、审批 UI、定时任务与前台请求之间的排队 |
+| 单机多个独立进程 | 同一台设备各自打开本地 SQLite，成功领取后再恢复会话 | 按会话和重叠写入范围协调，交接后销毁旧实例。参见[领取示例](./local-sqlite-workers.md) |
+| 跨主机 Worker | 调度器分配执行权，Worker 经注入的 `SessionStore` 加载历史 | 调度租约、失效处理、鉴权、持久化、去重与执行环境。SDK 没有内置 PostgreSQL 或远程沙箱服务 |
 
 ```mermaid
 sequenceDiagram
-    participant User as "用户 (交互会话)"
-    participant Interactive as "交互态 AIAgent"
-    participant Store as "业务 Cron 表 / 调度中心"
-    participant Sched as "调度器 (Temporal / K8s CronJob / APScheduler)"
-    participant Headless as "无头 Cron AIAgent (独立 Session)"
-
-    User->>Interactive: "每天 09:00 帮我巡检服务告警并汇总"
-    Interactive->>Store: 调用自定义工具 cronjob_manage(action="create", cron="0 9 * * *")
-    Store-->>Interactive: 返回 job_id="job_daily_ops"
-    Interactive-->>User: "已创建定时巡检任务 job_daily_ops"
-
-    Note over Sched,Headless: 次日 09:00 触发执行
-    Sched->>Headless: 装配独立无头 AIAgent (session_id="cron_job_daily_ops_20261220")
-    Headless->>Headless: 执行巡检工具 (disabled_toolsets=("clarify",), memory_store=None)
-    Headless-->>Sched: 返回 TurnResult (含 Usage 与审计记录)
-    Sched->>User: 通过 IM / 邮件 / Webhook 投递巡检报告
+    participant UI as 桌面或服务入口
+    participant H as 宿主
+    participant S as 会话存储
+    participant A as AIAgent
+    UI->>H: 请求与业务请求 ID
+    H->>H: 验证身份、检查重复请求、取得会话与工作区执行权
+    H->>A: 创建实例或复用独占的热实例
+    A->>S: 新实例读取已有历史或创建会话
+    A-->>H: 输出事件、工具和交互请求
+    H-->>UI: 按用户权限转发
+    UI-->>H: 审批、澄清或中断
+    H-->>A: 回复处理器或请求停止
+    A->>S: 追加消息、更新提示词或用量
+    A-->>H: TurnResult 或 TURN_END
+    H->>H: 核对结果，完成清理或标记待核对
+    H-->>UI: 业务完成状态
 ```
 
-### 3.1 推荐三层拆分
+**会话标识和租户标识都从已授权的业务记录取得。** `ScopedSessionStore` 约束会话访问。两个用户共用同一租户时，还需要应用层校验谁能查看和恢复哪个会话。记忆、技能库、终端、MCP 身份和工作区有各自的授权范围。
 
-1. **第一层（调度与存储层）**：
-   - **云端**：Temporal Schedules、Kubernetes `CronJob` 或 Celery Beat，确保高可用与防重放。
-   - **本地桌面端**：`APScheduler`（应用内轻量调度）或 OS 原生 `launchd` / `systemd timer` / Windows Task Scheduler。
-2. **第二层（无头隔离执行层）**：每次触发构造**全新隔离的 `AIAgent`**，严格遵守四项无头护栏：
-   - **独立会话 ID**：`session_id=f"cron_{job_id}_{run_id}"`，绝不污染用户交互会话历史。
-   - **禁用阻塞交互工具**：`disabled_toolsets=("clarify",)`，防止无人值守任务卡死在等待人工提问。
-   - **隔离记忆写入**：`memory_store=None`（或注入只读快照），避免定时日志刷爆用户个人长期记忆。
-   - **硬安全审批与超时**：`ApprovalConfig(mode="deny")`（只允许只读/业务白名单工具）或 `ApprovalConfig(mode="smart")` + `max_iterations=8` + `InterruptToken` 定时器超时兜底。
-3. **第三层（交互式管理闭环）**：向用户日常交互的 `AIAgent` 的 `ToolRegistry` 注册自定义业务工具 `cronjob_manage`，让用户直接用自然语言创建、查看、暂停或删除定时任务。
+## 2. 热实例复用与冷恢复
+
+同一会话固定归属一个进程时，可以保留工具状态、网络客户端和会话内审批。恢复时用同一租户和 `session_id` 从存储读取消息、已缓存的系统提示词与累计用量。仅靠恢复历史无法还原进程表、进行中的流、待答审批或内存里的工具状态。配置模板、密钥与连接由宿主重新装配，单独存放，勿把凭证写入 `metadata`。
+
+### 单进程会话池
+
+下例在**一个事件循环**中使用。每个键有独立的锁，从借用到归还覆盖整个调用。等待中的任务也算借用者，空闲清理不能越过它们。回收时用同一把锁等待旧实例关闭。池只适用于进程始终持有会话执行权的场景。
 
 ```python
-from __future__ import annotations
+import asyncio
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from time import monotonic
 
+from hermes_core import AIAgent, AgentConfig, ProviderConfig, ScopedSessionStore, SessionStore, ToolRegistry
+
+
+@dataclass
+class Slot:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    agent: AIAgent | None = None
+    borrowers: int = 0
+    idle_since: float = field(default_factory=monotonic)
+
+
+class AgentSessionPool:
+    def __init__(self, build: Callable[[str, str], AIAgent]):
+        self.build = build
+        self.slots: dict[tuple[str, str], Slot] = {}
+        self.closed = False
+
+    @asynccontextmanager
+    async def acquire(self, tenant_id: str, session_id: str):
+        if self.closed or not tenant_id or not session_id:
+            raise ValueError("会话池已关闭或缺少租户、会话标识")
+        key = (tenant_id, session_id)
+        slot = self.slots.setdefault(key, Slot())
+        slot.borrowers += 1
+        try:
+            async with slot.lock:
+                if slot.agent is None:
+                    slot.agent = self.build(tenant_id, session_id)
+                yield slot.agent
+        finally:
+            slot.borrowers -= 1
+            slot.idle_since = monotonic()
+
+    async def evict_idle(self, ttl_seconds: float = 900) -> None:
+        for key, slot in list(self.slots.items()):
+            if slot.borrowers or slot.lock.locked() or monotonic() - slot.idle_since < ttl_seconds:
+                continue
+            if self.slots.get(key) is not slot:
+                continue
+            async with slot.lock:
+                if slot.agent is not None:
+                    await slot.agent.aclose()
+                    slot.agent = None
+                if not slot.borrowers:
+                    del self.slots[key]
+
+    async def close_all(self) -> None:
+        self.closed = True
+        if any(s.borrowers or s.lock.locked() for s in self.slots.values()):
+            raise RuntimeError("先等待借用者与回收任务结束，再重新调用 close_all")
+        await self.evict_idle(ttl_seconds=0)
+
+
+def make_pool(store: SessionStore, route_for: Callable[[str], ProviderConfig]):
+    def build(tenant_id: str, session_id: str):
+        config = AgentConfig(provider=route_for(tenant_id), session_id=session_id)
+        return AIAgent(
+            config,
+            session_store=ScopedSessionStore(store, tenant_id),
+            tool_registry=ToolRegistry(),
+        )
+
+    return AgentSessionPool(build)
+
+
+async def run_pooled_turn(pool, tenant_id, session_id, prompt):
+    async with pool.acquire(tenant_id, session_id) as agent:
+        return await agent.arun_conversation(prompt)
+```
+
+- `route_for` 返回宿主已授权的 `ProviderConfig`。示例工厂是同步的，适用于已经解析好的配置和快速本地存储。远程密钥和慢查询应在异步装配阶段处理，并避免阻塞事件循环。需要离线验证时给 `build` 注入[快速入门的模拟客户端](./quickstart.md)。
+- 只有冷启动会调用 `build`。轮换凭证时，可在独占借用期间执行 `await agent.areconfigure(provider=route)`。若原来显式注入了 `llm_client`，一并替换该客户端或传 `llm_client=None` 恢复工厂创建。宿主负责关闭自己创建的旧客户端。
+- 工具从空注册表开始。桌面端确需文件操作时，按[工具手册](./tools-and-mcp.md)注册获准工具，提供 `workspace_dir` 和审批处理器。云端可注入[自定义执行后端](./subagents-and-terminals.md)。本地命令能访问的资源取决于操作系统权限。
+- 实例池没有调度不同会话对同一工作区的写入，也没有业务幂等或持久化失败隔离。任务系统应在借用之前完成排队。遇到保存失败时暂停该会话的后续任务，保留可用于核对的结果和历史，确认修复后才继续。
+- 停机时先停止接单、停止定时回收、等在途任务归还，再调用 `close_all()` 并关闭注入的存储。正在运行时调用 `close()` / `aclose()` 会请求中断并把清理推迟到回合退出。启用结束时蒸馏后，回收也可能触发模型和技能写入。
+
+## 3. 定时任务分三步接入
+
+1. **管理任务**。在交互实例上注册 `cronjob_manage` 等业务工具。由宿主绑定调用者，校验权限、时区、频率、指令和目标范围。创建、修改和删除都要经过业务授权。
+2. **领取任务**。调度器为一次触发分配稳定的运行 ID。用 `(tenant_id, job_id, scheduled_time)` 去重，保存任务状态，协调它涉及的会话、工作区和技能目录。重试沿用同一业务标识。
+3. **执行任务**。创建独立的无头实例，显式指定允许使用的工具。将执行结果与投递状态分开保存。通知失败时可以重投通知，避免重跑已完成的工具。
+
+下面保留一个管理工具和一个执行函数。`manage` 是宿主提供的、已绑定当前用户及其授权范围的同步函数，返回可序列化的业务结果。执行函数使用宿主为此次运行分配的独立会话 ID，默认用空注册表，仅让模型处理传入内容。
+
+```python
+import asyncio
 import json
-import uuid
-from typing import Any
 
 from hermes_core import (
-    AgentConfig,
-    AIAgent,
-    ApprovalConfig,
-    InterruptToken,
-    ProviderConfig,
-    ScopedSessionStore,
-    SessionStore,
-    ToolRegistry,
-    register_builtin_tools,
+    AIAgent, AgentConfig, ApprovalConfig, LLMClient, ProviderConfig,
+    ScopedSessionStore, SessionStore, ToolRegistry, TurnResult,
 )
 
 
-def register_cronjob_tool(registry: ToolRegistry, cron_repo: dict[str, dict[str, Any]]) -> None:
-    """向交互态 AIAgent 注册自定义 cronjob_manage 业务工具。"""
-
-    def _handle(args: dict[str, Any], ctx: Any) -> str:
-        action = args["action"]
-        if action == "create":
-            job_id = f"job_{uuid.uuid4().hex[:8]}"
-            cron_repo[job_id] = {
-                "job_id": job_id,
-                "cron": args["cron"],
-                "prompt": args["prompt"],
-                "enabled": True,
-            }
-            return json.dumps({"status": "created", "job": cron_repo[job_id]}, ensure_ascii=False)
-        if action == "list":
-            return json.dumps({"jobs": list(cron_repo.values())}, ensure_ascii=False)
-        if action == "delete":
-            removed = cron_repo.pop(args.get("job_id", ""), None)
-            return json.dumps({"status": "deleted" if removed else "not_found"})
-        return json.dumps({"error": f"Unknown action: {action}"})
+def register_cronjob_tool(registry: ToolRegistry, manage) -> None:
+    def handle(args, ctx):
+        action = args.get("action")
+        if action not in {"create", "list", "delete"}:
+            return json.dumps({"error": "unknown action"})
+        if action == "create" and not (args.get("cron") and args.get("prompt")):
+            return json.dumps({"error": "cron and prompt required"})
+        if action == "delete" and not args.get("job_id"):
+            return json.dumps({"error": "job_id required"})
+        return json.dumps(manage(args, ctx.session_id), ensure_ascii=False)
 
     registry.register(
         name="cronjob_manage",
         toolset="automation",
+        handler=handle,
         schema={
             "name": "cronjob_manage",
-            "description": "创建、查询或删除租户的定时任务（由企业调度平台执行）。",
+            "description": "创建、列出或删除当前用户获准管理的定时任务",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "list", "delete"]},
-                    "cron": {"type": "string", "description": "标准 5 段 Cron 表达式"},
-                    "prompt": {"type": "string", "description": "触发时下发给无头 Agent 的任务指令"},
+                    "cron": {"type": "string"},
+                    "prompt": {"type": "string"},
                     "job_id": {"type": "string"},
                 },
                 "required": ["action"],
+                "additionalProperties": False,
             },
         },
-        handler=_handle,
     )
 
 
 async def run_isolated_cron_job(
     *,
     tenant_id: str,
-    job_id: str,
-    run_id: str,
+    run_session_id: str,
     prompt: str,
     provider: ProviderConfig,
-    shared_store: SessionStore,
-    timeout_seconds: float = 120.0,
-) -> str:
-    """无头定时任务执行器：独立 session、禁 clarify、禁个人记忆污染、严格审批与超时。"""
-    token = InterruptToken()
+    store: SessionStore,
+    client: LLMClient | None = None,
+    timeout_seconds: float = 120,
+) -> TurnResult:
+    if not run_session_id:
+        raise ValueError("需要单独的定时任务会话 ID")
     config = AgentConfig(
         provider=provider,
-        session_id=f"cron_{job_id}_{run_id}",
+        session_id=run_session_id,
         max_iterations=8,
-        disabled_toolsets=("clarify",),
         approval=ApprovalConfig(mode="deny"),
-        metadata={"tenant_id": tenant_id, "cron_job_id": job_id, "run_id": run_id},
     )
     async with AIAgent(
         config,
-        session_store=ScopedSessionStore(shared_store, tenant_id),
-        memory_store=None,
-        interrupt_token=token,
+        llm_client=client,
+        session_store=ScopedSessionStore(store, tenant_id),
+        tool_registry=ToolRegistry(),
     ) as agent:
-        try:
-            result = await agent.arun_conversation(prompt)
-            return result.final_response
-        finally:
-            token.set("cron_finished")
+        async with asyncio.timeout(timeout_seconds):
+            return await agent.arun_conversation(prompt)
 ```
 
----
+`deny` 会拒绝需要审批的操作，不能单独保证只读。若要查询告警，在定时实例单独注册受限的查询工具，不要把任务管理、交互澄清和可写终端一并交给它。省略 `memory_store` 使用实例的默认内存存储。超时、取消、`completed=False` 或 `metadata["persistence_errors"]` 都要进入核对流程。超时后仍须确认同步代码和外部任务是否已经停止。
 
-## 4. IM / 桌面端 / Web 流式 UI 集成
+## 4. 把事件流接入 UI
 
-`AIAgent` 提供统一的异步事件流 `agent.astream(...)`（或同步/回调模式 `event_callback`），可将内部全部执行态实时映射为 WebSocket / SSE / 桌面 IPC / 企业 IM（飞书、钉钉、企业微信、Slack）的富文本卡片：
-
-- **流式事件路由**：
-  - `EventType.THINKING_DELTA` -> 渲染“思考过程”折叠块。
-  - `EventType.TEXT_DELTA` -> 逐字流式追加到前端气泡或 IM 流式卡片。
-  - `EventType.TOOL_CALL_START` / `TOOL_CALL_END` -> 展示工具执行状态胶囊（参数已由 `SecretRedactor` 脱敏）。
-  - `EventType.APPROVAL_REQUIRED` / `CLARIFY_REQUIRED` -> 推送交互式审批/澄清按钮卡片。
-  - `EventType.USAGE` / `TURN_END` -> 更新本次消耗统计与结束态。
-- **中途插话纠偏（`agent.steer(...)`）**：当 Agent 正在执行多轮工具调用时，用户发送补充指示可直接调用 `agent.steer("只扫描 src/ 目录，不要修改测试")`。指令以独立用户消息注入下一轮次，**不中断正在运行的工具，也不破坏 System Prompt 的 KV Cache**。
-- **停止按钮与紧急中止（`agent.interrupt(...)`）**：用户点击“停止生成”时调用 `agent.interrupt(reason="user_cancelled", hard_cancel=True)`，即时中断流式 LLM 请求并按父进程优先原则安全清理正在执行的终端命令。
-- **会话中无损热切换模型与策略（`await agent.areconfigure(...)`）**：用户在 UI 下拉框切换模型或把审批模式从 `ask` 切到 `smart` 时，调用 `areconfigure(...)` 会在当前轮次边界原子生效（绝不阻塞 asyncio 事件循环），且默认 `refresh_prompt=False` 完整保留既有对话历史与服务端 KV Prompt Cache。
+按授权后的业务请求绑定连接。流输出的临时文本按 `(session_id, turn_id, iteration)` 分组，重试时清除对应迭代，结束时用最终文本替换临时内容。下面只选取界面需要的字段，详细错误、思考内容、工具参数和结果不直接下发。回复正文的内容策略由宿主执行。
 
 ```python
-from __future__ import annotations
+from contextlib import aclosing
 
-from typing import Any, Awaitable, Callable
-
-from hermes_core import AIAgent, ApprovalConfig, EventType, ProviderConfig
+from hermes_core import AIAgent, EventType
 
 
-async def stream_turn_to_ws(
-    agent: AIAgent,
-    user_text: str,
-    send_json: Callable[[dict[str, Any]], Awaitable[None]],
-) -> None:
-    """将 AIAgent.astream(...) 实时桥接到 WebSocket / SSE 通道。"""
-    async for event in agent.astream(user_text):
-        if event.type is EventType.THINKING_DELTA and event.text:
-            await send_json({"kind": "thinking", "delta": event.text})
-        elif event.type is EventType.TEXT_DELTA and event.text:
-            await send_json({"kind": "text", "delta": event.text})
-        elif event.type is EventType.TOOL_CALL_START:
-            await send_json({"kind": "tool_start", "tool": event.tool_name, "id": event.tool_call_id})
-        elif event.type is EventType.TOOL_CALL_END:
-            await send_json({"kind": "tool_end", "tool": event.tool_name, "id": event.tool_call_id})
-        elif event.type is EventType.USAGE and event.usage:
-            await send_json({"kind": "usage", "usage": event.usage})
-        elif event.type is EventType.ERROR:
-            await send_json({"kind": "error", "message": event.error})
-        elif event.type is EventType.TURN_END:
-            await send_json({"kind": "done", "session_id": event.session_id})
-
-
-async def handle_ui_control(agent: AIAgent, cmd: dict[str, Any]) -> None:
-    """处理前端控制指令：中途纠偏、停止、在线热切模型与审批策略。"""
-    action = cmd["action"]
-    if action == "steer":
-        agent.steer(str(cmd["message"]))
-    elif action == "stop":
-        agent.interrupt(reason="user_clicked_stop", hard_cancel=True)
-    elif action == "switch_model":
-        # 默认 refresh_prompt=False，保留既有历史与 KV Prompt Cache
-        await agent.areconfigure(
-            provider=ProviderConfig(model=str(cmd["model"]), api_key=str(cmd["api_key"])),
-        )
-    elif action == "set_approval_mode":
-        await agent.areconfigure(
-            approval=ApprovalConfig(mode=str(cmd["mode"])),
-        )
+async def stream_turn_to_ws(agent: AIAgent, user_text: str, send_json):
+    end = None
+    async with aclosing(agent.astream(user_text)) as stream:
+        async for event in stream:
+            key = dict(session_id=event.session_id, turn_id=event.turn_id, iteration=event.iteration)
+            if event.type is EventType.TEXT_DELTA and event.text:
+                await send_json(dict(key, kind="text", delta=event.text))
+            elif event.type is EventType.STATUS and event.data.get("phase") == "stream_reset":
+                await send_json(dict(key, kind="reset"))
+            elif event.type in (EventType.TOOL_CALL_START, EventType.TOOL_CALL_END):
+                await send_json(dict(key, kind=event.type.value, tool=event.tool_name))
+            elif event.type is EventType.TURN_END:
+                end = event
+                await send_json(dict(
+                    key, kind="done", text=event.text,
+                    completed=bool(event.data.get("completed")),
+                    interrupted=bool(event.data.get("interrupted")),
+                    save_error=bool(event.data.get("persistence_errors")),
+                ))
+    if end is None:
+        raise RuntimeError("未收到回合结束事件，请核对任务状态")
+    return end
 ```
 
----
+- `send_json` 是宿主提供的异步函数。慢消费者应有发送超时和断连策略。此例在断连抛错时关闭流。需要后台继续执行时，由独立任务持有流，UI 只订阅业务事件。
+- 先验证用户有权控制当前回合，再把停止或纠偏路由到持有该回合的进程。`agent.interrupt(reason="user_cancelled", hard_cancel=True)` 请求停止当前回合及活动子代理。`agent.steer(message)` 将非空补充消息排队，通常在工具轮之后注入，返回 `True` 表示已入队。
+- `APPROVAL_REQUIRED` 和 `CLARIFY_REQUIRED` 用于展示。宿主仍须注入对应处理器，在其中关联一次性请求、验证答复身份并设置时限。不能让等待审批的接口再次排队借用同一会话。模型切换和审批策略变更也应由服务端校验，客户端仅提交逻辑选择。
 
-## 5. 可观测性、审计与计费流水线
+## 5. 审计和用量核对
 
-`hermes-core` 通过每实例独立的 `HookRegistry` 与 `EventType.USAGE` 提供完整的可观测性埋点，天然区分**主对话调用**与**后台辅助调用**，可直接对接 OpenTelemetry、Prometheus 与企业租户计费账本：
+| 信号 | 可以记录 | 限制 |
+| --- | --- | --- |
+| `pre_llm_call` | 回合 ID、候选模型、是否显式阻断 | 在主回合入口触发。鉴权与硬配额应由宿主在调用前完成 |
+| `post_llm_call` | 成功路径的模型、回合用量与调用数 | 失败、中断和提前返回可能跳过，不能用它独立结算 |
+| `pre_tool_call` / `post_tool_call` | 工具名、状态、耗时和关联 ID | 校验失败等早退路径未必有后置事件。重要写操作还需业务系统保存执行凭据 |
+| `pre_auxiliary_call` / `post_auxiliary_call` | 辅助任务、模型、用量、错误和耗时 | 与主回合分开核对，避免漏掉压缩、智能审批和技能蒸馏等辅助调用 |
+| `USAGE`、`TURN_END`、`TurnResult` | 逐次显示、回合汇总和持久化异常 | 同一份用量可能出现在多个信号里，按业务请求与回合去重 |
+| `on_session_end` | 资源回收或重设时的会话标识 | 同一持久会话可多次冷启动、关闭。不能推断用户已删除会话 |
 
-| Hook / 事件 | 触发时机 | 关键参数 | 典型企业用途 |
-| :--- | :--- | :--- | :--- |
-| `pre_llm_call` | 主对话轮次进入模型循环前 | `session_id`, `turn_id`, `model`, `user_message`, `messages` | 租户配额前检、敏感词/合规拦截（返回 `{"action": "block", ...}`） |
-| `post_llm_call` | 主对话轮次完成后 | `session_id`, `turn_id`, `model`, `final_response`, `usage`, `api_calls`, `completed` | 主任务 Token 计费入账、SLA 延迟统计 |
-| `pre_tool_call` | 每次工具执行前（fail-closed） | `tool_name`, `args`, `session_id`, `turn_id`, `tool_call_id`, `ctx` | RBAC 权限校验、参数重写、高危策略拦截 |
-| `post_tool_call` | 每次工具执行后 | `tool_name`, `args`, `result`, `duration_ms`, `status`, `error`, `session_id` | 不可篡改审计日志、工具成功率与 P99 耗时监控 |
-| `pre_auxiliary_call` / `post_auxiliary_call` | 压缩 / `smart` 审批 / `SkillCurator` 后台模型调用前后 | `task`, `session_id`, `model`, `provider`, `usage`, `duration_ms`, `error` | 后台辅助成本独立核算（绝不污染主轮次账单） |
-| `on_session_end` | `reset_session()` 或 `close()`/`aclose()` 时 | `session_id`, `messages` | 归档审计摘要、刷新 Prometheus 指标 |
-| `EventType.USAGE` | 每次模型响应实时产出 | `event.usage` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`) | 实时余额扣减与流式面板 Token 计量 |
+下面只将工具观测数据送入进程内线程安全队列。同步钩子可能运行在工作线程。接入异步消费者时可用事件循环的 `call_soon_threadsafe` 跨线程投递，另行定义队列满时的行为和持久化策略。
 
 ```python
-from __future__ import annotations
-
-import threading
-from dataclasses import dataclass, field
-from typing import Any
-
+from queue import SimpleQueue
 from hermes_core import HookRegistry
 
 
-@dataclass
-class TenantLedger:
-    """线程安全的租户审计与 Token 计费聚合器（可无缝对接 OTel / Prometheus / DB）。"""
+def build_observer(tenant_id: str):
+    events = SimpleQueue()
+    hooks = HookRegistry()
 
-    tenant_id: str
-    primary_prompt_tokens: int = 0
-    primary_completion_tokens: int = 0
-    primary_cached_tokens: int = 0
-    auxiliary_calls: int = 0
-    tool_audit: list[dict[str, Any]] = field(default_factory=list)
-    sessions_closed: list[str] = field(default_factory=list)
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    def record_tool(session_id, turn_id, tool_name, status, duration_ms):
+        events.put((tenant_id, session_id, turn_id, tool_name, status, duration_ms))
 
-    def attach(self, hooks: HookRegistry) -> None:
-        def _on_post_llm(
-            session_id: str,
-            model: str,
-            usage: dict[str, Any],
-            api_calls: int,
-        ) -> None:
-            with self._lock:
-                self.primary_prompt_tokens += int(usage.get("prompt_tokens", 0))
-                self.primary_completion_tokens += int(usage.get("completion_tokens", 0))
-                self.primary_cached_tokens += int(usage.get("cached_tokens", 0))
-
-        def _on_post_tool(
-            tool_name: str,
-            status: str,
-            duration_ms: float,
-            session_id: str,
-        ) -> None:
-            with self._lock:
-                self.tool_audit.append({
-                    "tenant_id": self.tenant_id,
-                    "session_id": session_id,
-                    "tool": tool_name,
-                    "status": status,
-                    "duration_ms": duration_ms,
-                })
-
-        def _on_post_aux(task: str, model: str, duration_ms: float = 0.0) -> None:
-            with self._lock:
-                self.auxiliary_calls += 1
-
-        def _on_session_end(session_id: str) -> None:
-            with self._lock:
-                self.sessions_closed.append(session_id)
-
-        hooks.register("post_llm_call", _on_post_llm, owner="billing")
-        hooks.register("post_tool_call", _on_post_tool, owner="audit")
-        hooks.register("post_auxiliary_call", _on_post_aux, owner="billing-aux")
-        hooks.register("on_session_end", _on_session_end, owner="audit")
+    hooks.register("post_tool_call", record_tool, owner="audit")
+    return hooks, events
 ```
 
----
+将 `hooks` 通过 `hook_registry=hooks` 注入实例。`SimpleQueue` 未限容量、进程退出会丢失内容，适合演示。计费持久化应由宿主按请求、回合和调用标识去重，主回合、子任务与辅助调用分别核对。缓存读取等明细可能已包含在输入总量中。遇到断流或提供方缺失用量时保留待核对记录。
 
-## 6. 业务扩展能力映射（替代已裁剪的消费级模块）
+## 6. 继续接入业务能力
 
-为保持核心 SDK 极简、安全、无重型依赖，`hermes-core` 有意识地裁剪了消费级个人工具与重型二进制解析库。企业业务层可通过 **标准 MCP Server**（`MCPServerConfig`）或 **自定义工具**（`ToolRegistry.register`）按需插拔，既保持进程轻量，又天然获得企业鉴权、限流与独立扩缩容能力：
+| 需求 | 推荐入口 | 需要宿主补齐 |
+| --- | --- | --- |
+| 浏览器、文档解析、知识库、工单系统 | [MCP 或自定义工具](./tools-and-mcp.md) | 目标地址、身份、读写权限、配额和操作幂等 |
+| 长期记忆、公共技能及个人技能 | [存储与蒸馏](./persistence-skills-curator.md) | 按主体过滤，持久化待审提案并审核发布。`auto_apply=False` 本身不创建审核队列 |
+| 命令执行或远程计算 | [终端后端与子代理](./subagents-and-terminals.md) | 挂载、网络、资源配额、子任务与异常清理 |
 
-| 业务需求 | 推荐企业集成方案 | 接入方式 |
-| :--- | :--- | :--- |
-| **浏览器自动化（网页操作 / 截图）** | Playwright MCP Server / 内部无头浏览器池服务 | `MCPServerConfig(name="browser", transport="streamable_http", url="https://mcp.corp/playwright")` |
-| **联网搜索与网页抓取** | 企业内网搜索网关 / 合规外网检索代理（防 SSRF） | `MCPServerConfig` 或注册 `corp_web_search` / `corp_fetch` 自定义工具 |
-| **Office / PDF / OCR 文档解析** | 内部 Document AI / Apache Tika / MarkItDown MCP 服务 | `MCPServerConfig` 或注册 `extract_document` 自定义工具（支持多模态返回） |
-| **企业 IM / 工单 / CRM / ERP 集成** | 飞书 / 钉钉 / Slack / Jira / Salesforce 内部网关 | 按租户注册受 RBAC 保护的业务工具或只读/写分离 MCP Server |
-| **定时任务调度** | Temporal / K8s CronJob / Celery Beat / APScheduler | 参见本文第 3 节：交互态注册 `cronjob_manage` + 调度器拉起无头隔离 `AIAgent` |
-| **云端容器 / MicroVM 代码与命令沙箱** | K8s Pod / Firecracker / E2B / Modal 执行后端 | 继承 `TerminalBackend` 并注册至 `TerminalBackendFactory.register("k8s", ...)` |
-
----
-
-## 下一步阅读
-
-- 立即运行完整云端多租户实战示例：`uv run python examples/cloud_multitenant_harness.py`（源码：[`examples/cloud_multitenant_harness.py`](../examples/cloud_multitenant_harness.py)）
-- 立即运行完整本地办公端实战示例：`uv run python examples/local_office_harness.py`（源码：[`examples/local_office_harness.py`](../examples/local_office_harness.py)）
-- 查看单机 Docker Compose 全服务端组件选型与部署模板：请参阅 [全服务端选型与单机 Docker Compose 部署方案](./enterprise-deployment-blueprint.md)
-- 深入了解自定义工具与 MCP Server 接入：请参阅 [工具系统、MCP 与钩子](./tools-and-mcp.md)
-- 深入了解自定义沙箱后端与子智能体编排：请参阅 [子智能体与终端沙箱](./subagents-and-terminals.md)
+离线对照示例见[桌面端](../examples/local_office_harness.py)和[云端多租户](../examples/cloud_multitenant_harness.py)。后者使用模拟执行后端。若要将上述组件分成独立服务，继续阅读[部署蓝图](./enterprise-deployment-blueprint.md)。

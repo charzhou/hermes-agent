@@ -1,412 +1,371 @@
-# 工具系统、外部 MCP 与 Hook 中间件
+# 工具系统、MCP 与生命周期钩子
 
-本文档详细介绍 `hermes-core` 的每实例工具运行时（`hermes_core.tools`）、内置工具集、Snowball BM25 延迟工具发现、外部 MCP 服务器集成以及 Fail-Closed 生命周期 Hook 机制。
+宿主通过 `ToolRegistry` 注册工具，用 `AgentConfig` 选择每个会话可用的工具集，再由 `ToolExecutor` 解析参数并调用处理器。接入外部服务时，先限制服务端权限与工具清单，再决定哪些声明需要常驻模型上下文。
 
-相关文档：[文档首页](./index.md) · [配置与热更新](./configuration.md) · [安全与审批体系](./security-and-approval.md) · [子智能体与终端沙箱](./subagents-and-terminals.md) · [完整 API 参考](./api-reference.md)
+[文档首页](./index.md) · [配置与热更新](./configuration.md) · [安全与审批](./security-and-approval.md) · [模型协议](./providers.md) · [API 参考](./api-reference.md)
 
----
+## 1. 选择会话工具
 
-## 1. 架构概览与执行管线
+未传 `tool_registry` 时，`AIAgent` 建立独立注册表并注册 9 组共 15 个内置工具。传入注册表后直接使用该对象，包括空注册表。需要在现有业务工具之外增加内置能力时，显式调用 `register_builtin_tools(registry, include_toolsets=...)`。
 
-与传统全局单例注册表不同，`hermes-core` 的整个工具子系统严格保持**每实例隔离与线程安全**：
+工具能否出现在模型请求中取决于四个步骤。
 
-- **`ToolRegistry`**：每个 `AIAgent` 拥有独立的线程安全注册表（`threading.RLock`），支持 `register` / `unregister` / `register_toolset` / `clone`，绝无进程级全局可变工具缓存，多租户并发部署可安全使用完全不同的工具面。
-- **`ToolEntry`**：封装单个工具的元数据（`name`、`toolset`、`schema`、`handler`、`check_fn`、`is_async`、`execution_timeout`、`max_result_size_chars`、`deferrable`、`is_builtin` 等）。
-- **`ToolExecutionContext`**：单次调用的依赖注入上下文容器，携带当前实例的 `session_id`、`turn_id`、`tool_call_id`、`task_id`、`workspace_dir`、`terminal_backend`、`process_registry`、`approval_gate`、`clarify_gate`、`session_store`、`memory_store`、`skill_source`、`hook_registry`、`interrupt_token`、`delegation_runner`、`todo_store`、`redactor`、`registry`、`agent_config` 等全部协作者。
-- **`ToolExecutor`**：统一的执行引擎，同时提供同步（`execute` / `execute_detailed`）和异步（`aexecute` / `aexecute_detailed`）入口，透明兼容同步和 `async def` 处理器，并在调用前后串联类型强转、Schema 校验、Fail-Closed 钩子、错误截断与敏感信息脱敏。
+1. `enabled_toolsets=None` 从注册表中所有工具开始选择，包含自定义业务工具。空元组 `()` 从空集合开始。指定名称时，递归展开工具集及其 `includes`。`all` 和 `*` 也包含自定义工具。
+2. 扣除 `disabled_toolsets` 对应的工具。这里会跳过组合包 `core` 和 `coding`，需要禁用终端时应写 `disabled_toolsets=("terminal",)`。只裁剪一个工具时，可克隆注册表再 `unregister(name)`。
+3. 检查 `check_fn` 等可用条件，生成动态描述，清洗参数 Schema，按需折叠延迟工具。没有 `clarify_handler` 时，默认注册的 `clarify` 会被过滤。
+4. `AIAgent` 追加自定义 `ContextEngine.get_tools()` 返回的定义。该步骤独立于注册表筛选。若要彻底关闭工具，应同时确认自定义引擎没有暴露工具。引擎工具名应与注册表工具名分开，避免同名时派发到引擎。
 
-```mermaid
-flowchart LR
-    A["LLM ToolCall (name, raw_args)"] --> B["JSON 解析与参数键还原 (unrename_tool_args)"]
-    B --> C["类型强转与 Schema 校验 (coerce_tool_args / check_tool_args)"]
-    C --> D["pre_tool_call 链式 Hook (顺序传递修改后的 args / 异常超时 Fail-Closed)"]
-    D -->|被拦截| E["返回 blocked 错误 JSON"]
-    D -->|参数被 Hook 修改| F["二次强转与 Schema 复验"]
-    D -->|未修改放行| G["Handler 执行 (sync / async + 中断与超时保护)"]
-    F --> G
-    G --> H["结果归一化与错误体有界截断 (MAX_TOOL_ERROR_CHARS=2048)"]
-    H --> I["SecretRedactor 脱敏 (含多模态 JSON 递归脱敏)"]
-    E --> J["post_tool_call 通知 Hook"]
-    I --> J
-    J --> K["回传给 Agent Turn Loop"]
-```
+`agent.enabled_tool_names` 返回解析后的实际工具名称，包含已折叠的工具。手工增删注册项后，在两轮之间调用 `agent.refresh_tools()`。该方法刷新工具定义，已缓存的系统提示保持不变。需要同时更新提示时，使用 `agent.reconfigure(..., refresh_prompt=True)`。
 
-### 核心安全与一致性保障
+### 13 个预定义工具集
 
-1. **联合类型字符串保真**：`coerce_tool_args` 在参数 Schema 允许 `"string"`（例如 `type: ["string", "null"]`、`["string", "integer"]` 或 `anyOf: [{"type": "string"}, {"type": "null"}]`）时严格保留原始字符串，不会把 `"null"`、`"0123"`、`"true"` 误转为 `None`、`123`、`True`。
-2. **`pre_tool_call` 链式传递与 Fail-Closed**：多个 `pre_tool_call` 钩子按 `(priority, seq)` 顺序串联执行，Hook N+1 始终看到 Hook N 改写后的参数；任何钩子抛出异常、超过 `callback_timeout` 或返回非法非 `None`/非 `Mapping` 值（如 `False`）都会立即 Fail-Closed 阻断调用。
-3. **桥接工具同样受控**：延迟工具发现的内置桥接调用 `tool_search` 与 `tool_describe` 同样走 `pre_tool_call` / `post_tool_call` 中间件，无法绕过策略审计。
-4. **全链路错误截断与脱敏**：工具输出和错误消息受 `max_error_chars`（默认 2,048 字符）截断；`SecretRedactor` 会对普通文本以及多模态信封（`{"_multimodal": True, ...}` / `{"__hermes_multimodal__": True, ...}`）内的所有字符串字段执行递归脱敏（同时豁免 Base64 媒体数据字段避免破坏图片内容）。
-
----
-
-## 2. 编写与注册自定义企业工具
-
-宿主业务层可以直接向 `ToolRegistry` 注册同步或异步工具，再注入给 `AIAgent(config, tool_registry=registry)`。若希望在保留默认内置工具的前提下追加企业工具，先调用 `register_builtin_tools(registry)`。
-
-### 2.1 同步工具、异步工具与模板克隆
-
-```python
-import json
-from typing import Any
-
-from hermes_core import (
-    AgentConfig,
-    AIAgent,
-    ApiMode,
-    ProviderConfig,
-    ToolExecutionContext,
-    ToolRegistry,
-    register_builtin_tools,
-)
-from hermes_core.tools.registry import tool_error, tool_result
-
-
-def query_order_sync(args: dict[str, Any], ctx: ToolExecutionContext | None = None) -> str:
-    order_id = str(args.get("order_id", "")).strip()
-    if not order_id:
-        return tool_error("'order_id' is required.")
-    tenant = ctx.metadata.get("tenant_id", "default") if ctx else "default"
-    return tool_result({"order_id": order_id, "tenant": tenant, "status": "SHIPPED"})
-
-
-async def fetch_ticket_async(args: dict[str, Any], ctx: ToolExecutionContext | None = None) -> str:
-    ticket_id = args["ticket_id"]
-    # 异步处理器在 AIAgent.run_conversation() 和 arun_conversation() 中均可无缝执行
-    return json.dumps({"ticket_id": ticket_id, "priority": "P1"}, ensure_ascii=False)
-
-
-# 1. 构建模板注册表（可在启动时构建一次）
-template_registry = ToolRegistry()
-register_builtin_tools(template_registry)
-
-template_registry.register(
-    name="erp_query_order",
-    toolset="erp",
-    schema={
-        "name": "erp_query_order",
-        "description": "按订单号查询企业 ERP 订单状态。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "order_id": {"type": "string", "description": "订单编号，例如 ORD-2026-001"},
-            },
-            "required": ["order_id"],
-        },
-    },
-    handler=query_order_sync,
-    description="查询 ERP 订单",
-    execution_timeout=15.0,
-)
-
-template_registry.register(
-    name="itsm_fetch_ticket",
-    toolset="itsm",
-    schema={
-        "name": "itsm_fetch_ticket",
-        "description": "异步查询 ITSM 工单详情。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "ticket_id": {"type": "string", "description": "工单编号"},
-            },
-            "required": ["ticket_id"],
-        },
-    },
-    handler=fetch_ticket_async,
-    description="查询 ITSM 工单",
-)
-
-# 2. 注册自定义工具集（供 AgentConfig.enabled_toolsets / disabled_toolsets 精确控制）
-template_registry.register_toolset(
-    name="enterprise_ops",
-    description="ERP 与 ITSM 企业工具合集",
-    includes=("erp", "itsm"),
-)
-
-# 3. 为单个租户/会话克隆隔离副本，按需移除或追加工具
-tenant_registry = template_registry.clone()
-tenant_registry.unregister("execute_code")  # 单工具精细裁剪直接操作 ToolRegistry
-
-config = AgentConfig(
-    provider=ProviderConfig(
-        api_mode=ApiMode.CHAT_COMPLETIONS,
-        model="gpt-4.1",
-        api_key="sk-placeholder",
-    ),
-    enabled_toolsets=("file", "enterprise_ops"),
-)
-agent = AIAgent(config, tool_registry=tenant_registry)
-# 使用完毕后释放每实例资源（或使用 with AIAgent(...) as agent:）
-agent.close()
-```
-
-> **提示（如何按单工具裁剪）**：`AgentConfig` 通过 `enabled_toolsets` / `disabled_toolsets` 按工具集粒度控制开关；如需在某个会话中精确启用或禁用单个工具，请克隆 `ToolRegistry` 后直接调用 `registry.unregister("tool_name")` 或只注册目标工具。
-
-### 2.2 工具返回值契约与多模态信封
-
-`ToolRegistry.normalize_handler_result` 支持三类返回值：
-
-1. **JSON 字符串**（推荐，如 `tool_result(...)` / `tool_error(...)` / `json.dumps(...)`）：自动对超过 `MAX_TOOL_ERROR_CHARS`（2,048 字符）的 `error` 字段执行有界截断。
-2. **普通 `dict`**：自动序列化为 JSON 字符串。
-3. **多模态结果信封**：当工具需要向支持视觉的模型返回图文混合内容时，返回包含 `"_multimodal": True` 与 `"content": [...]` 的字典：
-
-```python
-from typing import Any
-
-from hermes_core import ToolExecutionContext
-
-
-def render_chart_tool(args: dict[str, Any], ctx: ToolExecutionContext | None = None) -> dict[str, Any]:
-    png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    return {
-        "_multimodal": True,
-        "content": [
-            {"type": "text", "text": "已生成 Q4 营收趋势图。"},
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
-        ],
-    }
-```
-
-### 2.3 动态描述重写与跨工具引用卫生
-
-`resolve_tool_definitions` 在发送给模型之前会执行两步加工：
-
-1. **动态交叉引用重写（`apply_dynamic_schemas`）**：仅当对应兄弟工具实际启用时才注入引导提示（例如只有 `patch` 启用时 `write_file` 描述才提示优先使用 `patch`；`execute_code` 描述仅列出当前会话中实际启用的沙箱桥接函数）。确保**不会向模型提及任何已禁用的工具**。
-2. **四协议兼容 Schema 清洗（`sanitize_tool_schemas`）**：自动归一化 `type: [...]` 数组、展开可空 `anyOf`/`oneOf`、合并顶层 `allOf`/`anyOf`/`oneOf` 属性后剥离顶层组合子、将非规范参数键（如 `$filter`、`a/b`）确定性重命名为合法键（如 `_filter`、`a_b`）并在调用执行前通过 `unrename_tool_args`（递归覆盖嵌套 `anyOf`/`oneOf`/`allOf` 与数组元素）还原为原始线协议键名。输出兼容 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Google GenAI 四大协议。
-
----
-
-## 3. 内置工具集与 9 组内置工具
-
-`hermes_core.tools.toolsets.BUILTIN_TOOLSETS` 定义了全部 **13 个内置工具集**（11 个原子/运行时工具集 + 2 个组合包）：
-
-| 工具集名称 | 包含工具 / 组合 | 说明 |
+| 工具集 | 工具或组成 | 接入要点 |
 | --- | --- | --- |
-| `file` | `read_file`, `write_file`, `patch`, `search_files` | 工作区感知的文件读/写/补丁/搜索 |
-| `terminal` | `terminal`, `process_manage` | 前台/后台命令执行与后台进程生命周期管理 |
-| `code_execution` | `execute_code` | 隔离 Python 子进程脚本执行与受控工具 RPC 桥接 |
-| `delegation` | `delegate_task` | 并行/分层子智能体委派 |
-| `skills` | `skills_list`, `skill_view`, `skill_manage` | 过程性技能文档检索、完整查看与增删改 |
-| `todo` | `todo_list` | 每 Agent 隔离的带版本号任务规划清单 |
-| `memory` | `memory` | 绑定注入 `MemoryStore` 的跨会话结构化记忆 |
-| `session_search` | `session_search` | 绑定注入 `SessionStore` 的历史会话检索与召回 |
-| `clarify` | `clarify` | 绑定注入 `ClarifyHandler` 的结构化澄清问答 |
-| `mcp` | 动态发现（`mcp_<server>_<tool>`） | 来自外部 MCP 服务器的全部已注册工具 |
-| `context_engine` | 动态暴露（由当前 `ContextEngine` 提供） | 上下文引擎注册的运行时工具 |
-| `coding` | 组合：`file`, `terminal`, `code_execution`, `skills`, `todo`, `delegation`, `memory`, `session_search` | 面向软件工程/研发任务的预置工具包 |
-| `core` | 组合：全部 9 组内置工具 + `context_engine` + `mcp` | 默认企业工具包（当 `enabled_toolsets=None` 时生效） |
+| `file` | `read_file`、`write_file`、`patch`、`search_files` | 配置工作区与文件策略 |
+| `terminal` | `terminal`、`process_manage` | 本地或注入的终端后端及后台进程表 |
+| `code_execution` | `execute_code` | 启动宿主 Python 子进程 |
+| `delegation` | `delegate_task` | 受委派开关、深度和共享迭代预算限制 |
+| `skills` | `skills_list`、`skill_view`、`skill_manage` | 读取或修改 `SkillSource` 中的文档和附件 |
+| `todo` | `todo_list` | 按实例维护任务清单与修订号 |
+| `memory` | `memory` | 读写注入的 `MemoryStore` |
+| `session_search` | `session_search` | 检索 `SessionStore` 中可见的会话 |
+| `clarify` | `clarify` | 由宿主提供澄清回调 |
+| `mcp` | 所有已注册的 MCP 工具 | 可按 `mcp-<服务名>` 进一步限定 |
+| `context_engine` | 上下文工具集合名 | 自定义引擎也可直接提供定义和处理器 |
+| `coding` | `file`、`terminal`、`code_execution`、`skills`、`todo`、`delegation`、`memory`、`session_search` | 研发工具组合 |
+| `core` | 九组内置工具及 `context_engine`、`mcp` | 显式选择此包时，独立的业务工具集需另加 |
 
-### 9 组内置工具能力与安全边界速查
-
-1. **`file`（`hermes_core/tools/builtin/files.py` + `patch_engine.py`）**
-   - `read_file`：专注源码与纯文本读取（`N|content` 行号格式、支持正/负 `offset` 尾读与目录列表）。强制工作区 `realpath` 与符号链接入口边界校验、`classify_file_read` 拦截 `.env`/`.env.*`/私钥/凭据文件、拒绝 FIFO/设备文件与 Windows NT 命名空间路径；对 `.pdf`/`.docx`/`.xlsx`/`.sqlite`/含空字节等二进制文件直接明确拒绝（不再内嵌重型二进制提取器，如需 Office/PDF 解析请通过 MCP 或自定义工具接入）。
-   - `write_file`：原子临时文件替换写入，自动保留已有文件权限（`st_mode`，新文件默认 `0o644`）与工作区内符号链接目标；拦截误粘贴 `read_file` 行号前缀（`1|...`）；通过 `ApprovalGate.check_write` 审批（无 Gate 时依然 Fail-Closed 执行工作区与硬拒绝底线）。
-   - `patch`：支持 `mode="replace"`（10 级有序模糊匹配，但相似度策略 `block_anchor`/`context_aware` 强制至少 3 行且固定 0.75 阈值防止误改无关单行，匹配到相似度策略时显式输出 `strategy` 与 `warning`）与 `mode="patch"`（V4A 多文件补丁，验证阶段检查父路径是否为常规文件并模拟纯新增 hunk，写入阶段具备完整逆向事务回滚）。读取前即执行 `classify_file_read` 防止不匹配提示泄漏敏感文件内容，并严格保持 UTF-8（拒绝静默损坏非 UTF-8 文件）与 CRLF/LF 原有行尾；跨文件系统移动自动回退 `shutil.move`。
-   - `search_files`：优先调用最小隔离环境的 `rg`（带 `--` 防止参数注入），不可用时回退纯 Python 正则/glob 搜索；无论是搜索根路径、遍历目录还是 `rg` 输出过滤，均逐文件执行工作区边界与 `classify_file_read` 过滤。
-2. **`terminal`（`hermes_core/tools/builtin/terminal.py`）**
-   - `terminal`：支持前台执行（超时与 40/60 头尾截断）与 `background=true` 后台进程启动；在执行前将 `command` 与显式 `env` 一并送入 `ApprovalGate.check_command(..., env=env)`；依据后端的 `is_ephemeral_sandbox` 标志判断是否属于临时沙箱。
-   - `process_manage`：支持 `list`、`poll`、`log`、`wait`、`kill`、`write`、`submit`、`close`、`handoff`；所有操作均传递 `caller_task_id=ctx.task_id` 强制归属隔离，防止子智能体窥探或终止父智能体进程。
-3. **`code_execution`（`hermes_core/tools/builtin/code_execution.py`）**
-   - `execute_code`：在最小无密钥环境（不读 `os.environ`，无 `~/.hermes`）的子 Python 进程中运行脚本，通过每调用独立的 256-bit 令牌鉴权本地 UDS/loopback RPC 桥接 `hermes_tools`（仅暴露 `SANDBOX_ALLOWED_TOOLS` 与当前会话启用工具的交集，并统一回流 `ToolExecutor` 走完整 Hook/审批/脱敏）。
-   - **非本地后端安全守卫**：当激活的 `terminal_backend` 非本地（如自定义 K8s / MicroVM 沙箱）时默认拒绝在宿主机运行未沙箱化的 Python，除非显式设置 `TerminalConfig(allow_host_code_execution=True)`。
-   - 每次调用绑定独立子 `InterruptToken`，超时或中断时优先取消在途嵌套 RPC 调用并借助 `drain_process_streams` 安全排空管道，避免孙进程持有管道导致的卡顿或线程/FD 泄漏。
-4. **`skills`（`hermes_core/tools/builtin/skills.py`）**
-   - `skills_list`：列出当前 `SkillSource` 中可用技能摘要（含分类与标签过滤）。
-   - `skill_view`：完整返回技能正文或支持文件（如 `references/...`）。**硬不变量**：绝不暴露 `offset`/`limit` 分页截断参数，确保指令型技能文档始终完整送达模型。
-   - `skill_manage`：支持 `create`、`edit`、`patch`、`write_file`、`remove_file`、`delete`；写盘时正文与 YAML Frontmatter 严格分离，与 `DirectorySkillSource` 协同仅写入单份标准 Frontmatter。
-5. **`todo`（`hermes_core/tools/builtin/todo.py`）**：`todo_list` 绑定每 Agent 独立的 `TodoStore` 实例（带修订号与线程锁），绝无全局状态。
-6. **`memory`（`hermes_core/tools/builtin/memory.py`）**：`memory` 工具支持 `read`/`list`/`search`/`add`/`replace`/`delete` 批量操作，严格读写注入的 `ctx.memory_store`。
-7. **`session_search`（`hermes_core/tools/builtin/session_search.py`）**：`session_search` 严格查询注入的 `ctx.session_store`（多租户下自动受 `ScopedSessionStore` 隔离）。
-8. **`clarify`（`hermes_core/tools/builtin/clarify.py`）**：`clarify` 严格路由至 `ctx.clarify_gate` / `ClarifyHandler`，支持单题（最多 4 选项）或最多 5 题批量结构化澄清。
-9. **`delegation`（`hermes_core/tools/builtin/delegate.py`）**：`delegate_task` 路由至 `ctx.delegation_runner`，支持单任务与批量并发任务、`leaf`/`orchestrator` 角色、`output_schema` 结构化校验以及 `DelegationProvider` 动态扩展参数。
-
----
-
-## 4. Snowball BM25 延迟工具发现（Tool Search）
-
-当企业 Agent 同时挂载数十上百个业务工具或大型 MCP 服务器时，将所有工具 Schema 一次性塞入首轮请求会消耗大量 Prompt Token 并降低工具选择准确率。启用 `defer_tool_search=True`（或传入自定义 `ToolSearchConfig`）即可激活基于 Snowball 词干提取的 BM25 延迟发现机制：
-
-- **工作模式**：核心常驻工具（`CORE_TOOL_NAMES` 与 `deferrable=False` 工具）保持直出；其余大型扩展/MCP 工具被折叠，仅向模型暴露 3 个极轻量的桥接工具：
-  1. `tool_search(query, limit=...)`：基于 Snowball 词干 + BM25 检索候选工具（例如查询 `"create github issues"` 可准确命中 `github_create_issue`），内置每轮 `SearchLedger` 防止死循环空搜。
-  2. `tool_describe(names=[...])`：按需拉取目标工具清洗后的完整 JSON Schema。
-  3. `tool_call(name, arguments={...})`：代理执行延迟工具；在校验必填参数之前自动调用 `unrename_tool_args` 还原重命名后的参数键（如 `_filter` -> `$filter`），并完整触发目标工具的 `pre_tool_call`/`post_tool_call` Hook、审批与脱敏。
+下面的例子离线验证 `None`、空集合和显式白名单三种配置。
 
 ```python
-from hermes_core import AgentConfig, ApiMode, ProviderConfig, ToolRegistry, register_builtin_tools
-from hermes_core.tools import (
-    SearchLedger,
-    ToolSearchConfig,
-    assemble_tool_defs,
-    dispatch_tool_describe,
-    dispatch_tool_search,
-)
+from hermes_core import AgentConfig, AIAgent, ProviderConfig, ToolRegistry, register_builtin_tools
 
-# 方式 A：在 AgentConfig 中一键开启延迟工具发现
-agent_cfg = AgentConfig(
-    provider=ProviderConfig(api_mode=ApiMode.CHAT_COMPLETIONS, model="gpt-4.1", api_key="sk-placeholder"),
-    defer_tool_search=True,
-)
+template = ToolRegistry()
+register_builtin_tools(template, include_toolsets=("todo",))
+template.register("order_status", "orders", {"description": "查订单状态"}, lambda: {"status": "sent"})
 
-# 方式 B：精细配置 ToolSearchConfig（例如按上下文占比 threshold_pct 自动触发）
-ts_cfg = ToolSearchConfig(
-    enabled="auto",            # "auto" | "on" | "off"
-    threshold_pct=5.0,         # 工具 Schema 超过上下文窗口 5% 时自动折叠
-    search_default_limit=5,
-    max_search_limit=25,
-    listing="auto",            # 在系统提示中附带紧凑工具目录
-    listing_max_tokens=4000,
-)
-
-reg = ToolRegistry()
-register_builtin_tools(reg)
-all_defs = reg.get_definitions()
-assembly = assemble_tool_defs(all_defs, registry=reg, config=ToolSearchConfig(enabled="on"))
-search_json = dispatch_tool_search(
-    {"query": "read files"},
-    current_tool_defs=all_defs,
-    registry=reg,
-    config=ts_cfg,
-    ledger=SearchLedger(),
-)
-describe_json = dispatch_tool_describe(
-    {"names": ["read_file"]},
-    current_tool_defs=all_defs,
-    registry=reg,
-    config=ts_cfg,
-)
+for selected, expected in [
+    (None, {"todo_list", "order_status"}),
+    ((), set()),
+    (("core",), {"todo_list"}),
+    (("orders",), {"order_status"}),
+]:
+    cfg = AgentConfig(provider=ProviderConfig(model="offline"), enabled_toolsets=selected)
+    with AIAgent(cfg, tool_registry=template.clone()) as agent:
+        assert agent.enabled_tool_names == expected
 ```
 
----
+实现入口见 [toolsets.py](../hermes_core/tools/toolsets.py)、[schemas.py](../hermes_core/tools/schemas.py) 和 [AIAgent](../hermes_core/agent/core.py)。
 
-## 5. 外部 MCP 服务器集成
+## 2. 注册和执行自定义工具
 
-`hermes-core` 已在核心依赖中内置官方 `mcp` SDK（无需任何额外 `[extra]` 安装），并保持**按需懒加载**以维持零导入副作用。`MCPServerConfig` 与 `MCPClientManager` 严格由调用方显式注入配置，支持全部三种标准传输协议：
+`ToolRegistry.register` 接受工具名、工具集、声明和处理器。同一工具集内重复注册会替换旧条目。跨工具集替换需要 `override=True`。`clone()` 复制工具条目和 Schema，复用处理器及其闭包。不要把某个租户的连接、凭据或可变状态捕获到共享模板中。
 
-| 传输方式 (`transport`) | 必填字段 | 适用场景 | 安全与实现细节 |
-| --- | --- | --- | --- |
-| `stdio` | `command`（可选 `args`, `env`） | 本地办公插件、Sidecar 进程 | 通过 `StdioServerParameters` 启动子进程，显式传递 `env` |
-| `streamable_http` | `url`（可选 `headers`） | 云端微服务、企业 MCP 网关 | 适配 `mcp 2.x` 的 `httpx2.AsyncClient`，强制 `trust_env=False`（不读环境变量代理）与 `follow_redirects=False` |
-| `sse` | `url`（可选 `headers`） | 传统 SSE MCP 服务 | 自动注入 `httpx_client_factory`（`trust_env=False`、`follow_redirects=False`） |
-
-### 关键特性
-
-- **自动命名空间与过滤**：发现的工具按 `mcp_<server>_<tool>`（规范化并防长度溢出/碰撞）注册到对应 `ToolRegistry` 的 `mcp`（及 `mcp-<server>`）工具集；支持在 `MCPServerConfig` 上通过 `allowed_tools` / `blocked_tools` 做白名单或黑名单过滤，并对工具描述执行提示注入风险扫描（`scan_mcp_description`）。
-- **跨事件循环安全（`connect_all` 与 `aconnect_all`）**：`MCPClientManager` 记录每个客户端归属的 `asyncio` 事件循环：
-  - 异步应用调用 `await agent.aconnect_mcp()`（底层 `await manager.aconnect_all()`）时，客户端绑定在主事件循环；即使后续同步 `ToolExecutor.execute()` 在工作线程中运行，也会通过 `asyncio.run_coroutine_threadsafe(...).result()` 安全回调主循环，彻底杜绝跨循环 `RuntimeError`。
-  - 同步应用调用 `agent.connect_mcp()`（底层 `manager.connect_all()`）时，管理器在私有后台事件循环线程中维护长连接；同步调用与 `await ToolExecutor.aexecute()` 均可安全调度。
-- **分页自动拉取**：自动兼容 `mcp 2.x` 的 `list_tools(params=PaginatedRequestParams(cursor=...))` 与 `mcp 1.x` 的 `list_tools(cursor=...)` 游标分页。
+`ToolExecutionContext` 包含 `session_id`、`turn_id`、`tool_call_id`、`task_id`、`metadata`、中断令牌和本次调用可用的协作者。业务身份应来自宿主验证后的上下文。下面的例子用内存字典模拟订单查询，并验证异步处理器收到的是宿主指定的租户。
 
 ```python
 import asyncio
+import json
 
-from hermes_core import AgentConfig, AIAgent, ApiMode, MCPServerConfig, ProviderConfig
+from hermes_core import ToolExecutionContext, ToolRegistry
+from hermes_core.tools import ToolExecutor, tool_error
 
-config = AgentConfig(
-    provider=ProviderConfig(
-        api_mode=ApiMode.ANTHROPIC,
-        model="claude-sonnet-4-6",
-        api_key="sk-ant-placeholder",
-    ),
-    mcp_servers=(
-        MCPServerConfig(
-            name="jira",
-            transport="streamable_http",
-            url="https://mcp.internal.example.com/jira",
-            headers={"Authorization": "Bearer corp-mcp-token"},
-            timeout_seconds=30.0,
-            allowed_tools=("search_issues", "get_issue"),
-        ),
-        MCPServerConfig(
-            name="local_docs",
-            transport="stdio",
-            command="python3",
-            args=("-m", "my_company.docs_mcp_server"),
-            env={"DOCS_INDEX": "/opt/company/docs"},
-            blocked_tools=("delete_index",),
-        ),
-    ),
+orders = {("team-a", "001"): "shipped", ("team-b", "001"): "pending"}
+
+
+async def query_order(args, ctx: ToolExecutionContext):
+    order_id = args.get("order_id")
+    if not isinstance(order_id, str) or not order_id.isdigit():
+        return tool_error("订单号应为数字字符串")
+    status = orders.get((ctx.metadata["tenant_id"], order_id))
+    return {"status": status} if status else tool_error("找不到订单")
+
+
+registry = ToolRegistry()
+registry.register(
+    name="orders.lookup",
+    toolset="orders",
+    schema={
+        "description": "查询订单状态",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "required": ["order_id"],
+            "additionalProperties": False,
+        },
+    },
+    handler=query_order,
+    execution_timeout=5,
+    max_result_size_chars=4096,
 )
-
-
-async def run_with_mcp() -> None:
-    agent = AIAgent(config)
-    try:
-        discovered = await agent.aconnect_mcp(raise_on_error=False)
-        print("已发现 MCP 工具:", {k: [t.registered_name for t in v] for k, v in discovered.items()})
-        result = await agent.arun_conversation("查询近期高优先级 Jira 工单")
-        print(result.final_response)
-    finally:
-        await agent.aclose()
-
-
-# asyncio.run(run_with_mcp())
+registry.register_toolset("support", includes=("orders",))
+ctx = ToolExecutionContext(registry=registry, metadata={"tenant_id": "team-a"})
+executor = ToolExecutor(registry)
+result = asyncio.run(executor.aexecute_detailed("orders.lookup", {"order_id": "001"}, ctx))
+assert result.status == "ok" and json.loads(result.output)["status"] == "shipped"
+assert executor.execute_detailed("orders.lookup", {}, ctx).status == "error"
 ```
 
----
+在已有事件循环中直接 `await executor.aexecute_detailed(...)`。改为同步函数 `def query_order(args, ctx)` 也可以。独立调用 `ToolExecutor` 时，宿主要显式传入所需的 `enabled_tools`、钩子和审批协作者。若省略 `ctx`，执行器只构建默认上下文，不会读取某个 Agent 的配置。
 
-## 6. `HookRegistry` 生命周期中间件深度指南
+### 参数校验和调用顺序
 
-每个 `AIAgent` 拥有独立的 `HookRegistry` 实例（可通过构造参数注入），支持同步和 `async def` 回调、优先级排序（`priority` 数值越小越先执行，同优先级按注册顺序 `seq`）以及按 `owner` 批量注销（`unregister_owner("audit-plugin")`）。
+```mermaid
+flowchart TD
+    A["解析 JSON 对象或字典"] --> B["解析桥接工具和目标名称"]
+    B --> C["检查注册状态、启用范围和参数"]
+    C -->|失败| D["立即返回错误"]
+    C -->|继续| E["按顺序执行 pre_tool_call"]
+    E -->|改写参数| F["重新转换并检查参数"]
+    E -->|阻断| G["返回 blocked 并通知后置钩子"]
+    E -->|放行| H["执行目标处理器"]
+    F -->|通过| H
+    F -->|拒绝| G
+    H --> I["归一化、脱敏、限制输出长度"]
+    I --> J["通知 post_tool_call 并接收可选替换结果"]
+```
 
-### 全部 9 个官方 Hook（`KNOWN_HOOKS`）
+- **发给模型的声明**会根据兄弟工具调整描述，例如仅在有 `patch` 时给 `write_file` 增加相关提示。清洗器处理部分联合类型、顶层组合子和不规范的参数键。执行时 `unrename_tool_args` 会尝试把 `_filter` 等键还原为原始值。
+- **工具名称**与参数键分别处理。适配器在请求内把 `orders.lookup` 等名称转换成合法别名，再把模型返回的别名映射回注册名。钩子和执行器使用注册名。
+- **类型转换**依据声明尝试转换数字、布尔值和 JSON 容器。允许字符串时，`"001"`、`"true"` 等值保留原样。
+- **校验范围**包括可检查的内置工具必填项，以及显式设置 `additionalProperties=False` 的简单自定义对象中的未知字段。延迟调用另有必填项检查。执行器不会完整执行每条 JSON Schema 约束，业务处理器仍需校验必填值、格式、权限和资源归属。
+- **调用结果**中，`execute` 和 `aexecute` 返回字符串。对应的 `*_detailed` 方法返回 `ToolExecutionResult`，包含 `tool_name`、`output`、`status`、`duration_ms`、`error` 和 `blocked`。状态包括 `ok`、`error`、`blocked`、`interrupted`。
 
-| Hook 名称 | 触发时机 | Fail-Closed | 典型用途 |
-| --- | --- | --- | --- |
-| `pre_llm_call` | 主对话轮次每次调用 `LLMClient.complete` 之前 | 否 | 审计请求日志、统计上下文规模 |
-| `post_llm_call` | 主对话轮次每次 `LLMClient.complete` 返回之后 | 否 | Token 计费、延迟指标上报 |
-| `pre_tool_call` | 每次工具执行前（含 `tool_search`/`tool_describe`/`context_engine` 工具） | **是** | **策略拦截、动态改写参数、租户鉴权** |
-| `post_tool_call` | 每次工具执行后（含被拦截结果） | 否 | 审计工具输入输出、耗时监控 |
-| `pre_auxiliary_call` | 辅助 LLM 调用前（压缩、智能审批、技能蒸馏） | 否 | 区分辅助任务监控，**绝不污染主轮次 Hook** |
-| `post_auxiliary_call` | 辅助 LLM 调用后 | 否 | 辅助模型成本核算与审计 |
-| `on_session_start` | 会话首次初始化或重置后 | 否 | 初始化业务侧 Trace / 审计会话 |
-| `on_session_end` | 会话关闭或重置前 | 否 | 刷盘指标、通知外部工作流 |
-| `on_event` | 每次发出 `StreamEvent` 时（与 `event_callback` 并行） | 否 | 统一事件总线转发 |
+### 超时、输出与并发
 
-### 签名容错与 `pre_tool_call` 返回指令协议
+`execution_timeout` 以秒为单位，默认不限时。异步执行器通过工作线程调度同步处理器，原生协程在当前事件循环执行。配置超时后，执行器为本次处理器建立子中断令牌。超时会取消该令牌并舍弃迟到结果。同步函数可能继续运行，外部写入也不会自动撤回。写操作应在提交前检查 `ctx.interrupt_token`，由业务系统提供幂等保证。
 
-- **签名容错（Additive Payload Evolution）**：回调函数若声明 `**kwargs` 则接收完整载荷字典；若仅声明部分具名参数（如 `def guard(tool_name, args):`），框架会自动裁剪仅传入其声明的参数，确保未来新增载荷字段不会破坏存量回调。`on_event` 亦支持单参数 Lambda（如 `lambda event: ...`）。
-- **`pre_tool_call` 返回值协议**：
-  - `None` 或 `True`：放行且不修改参数。
-  - `{"action": "block", "message": "原因"}`（或 `{"blocked": True, "reason": "原因"}`）：阻断执行，返回结构化错误 JSON 给模型。
-  - `{"args": {...}}`：用新参数字典替换当前 `args`；**下一个 `pre_tool_call` 钩子将收到改写后的 `args`**，且在进入 Handler 前重新执行类型强转与 Schema 校验。
-  - **任何其他非 `None`/非 `Mapping` 返回值（如 `False`、`"block"`）、抛出异常或超出 `HookRegistry(callback_timeout=...)` 超时**：一律 **Fail-Closed 阻断执行**！
+处理器可返回字符串或字典，`tool_result(...)` 和 `tool_error(...)` 可用于构造 JSON 字符串。其他类型会触发返回值契约错误。默认对 JSON 中的长 `error` 字符串保留前 2,048 字符并追加截断标记。`max_result_size_chars` 单独限制处理器结果，超长文本截断，超长对象或数组转成有界错误。设置上限时应为图像数据和错误说明留出空间。
+
+同一批调用只要包含 `clarify`、`delegate_task`、`todo_list`、`memory`、`skill_manage`、`write_file`、`patch`、`terminal`、`process_manage` 或 `execute_code`，整批按顺序执行。其他批次最多同时执行 8 项，结果按原始调用顺序回填。自定义工具和 MCP 调用可能并发，宿主需按资源协调写操作。
+
+### 多模态结果
+
+回合识别带 `_multimodal=True` 或 `__hermes_multimodal__=True` 标记且 `content` 为列表的结果。执行器先返回序列化字符串，`build_tool_result_message` 再恢复内容块。下面用单像素 PNG 验证 Responses 请求中图像和文字仍是独立块。
 
 ```python
-from typing import Any
+from hermes_core import OpenAIClient, ToolRegistry
+from hermes_core.agent.message_flow import build_tool_result_message
+from hermes_core.tools import ToolExecutor
 
-from hermes_core import HookRegistry
-
-hooks = HookRegistry(callback_timeout=5.0)
-
-
-@hooks.on("pre_tool_call", priority=10, owner="security-policy")
-def enforce_read_limit(tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
-    # 1. 动态改写参数（后续 priority=20 的策略钩子将看到改写后的 limit）
-    if tool_name == "read_file" and int(args.get("limit", 500)) > 200:
-        return {"args": {**args, "limit": 200}}
-    return None
-
-
-@hooks.on("pre_tool_call", priority=20, owner="security-policy")
-def block_forbidden_tables(tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
-    # 2. 策略阻断
-    if tool_name == "erp_query_order" and str(args.get("order_id", "")).startswith("RESTRICTED-"):
-        return {"action": "block", "message": "无权查询受限订单前缀 RESTRICTED-"}
-    return None
-
-
-@hooks.on("post_tool_call", owner="telemetry")
-def record_tool_metrics(tool_name: str, duration_ms: float = 0.0, blocked: bool = False) -> None:
-    print(f"[audit] tool={tool_name} duration_ms={duration_ms:.1f} blocked={blocked}")
-
-
-@hooks.on("post_auxiliary_call", owner="billing")
-def track_aux_usage(task: str = "", usage: dict[str, int] | None = None) -> None:
-    # 仅捕获 compression / smart_approval / curator 等辅助调用，与主对话 post_llm_call 严格隔离
-    print(f"[aux-billing] task={task} usage={usage}")
+png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+registry = ToolRegistry()
+registry.register(
+    "preview", "images", {"description": "生成预览", "parameters": {"type": "object"}},
+    lambda: {
+        "_multimodal": True,
+        "content": [
+            {"type": "text", "text": "单像素预览"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
+        ],
+    },
+)
+raw = ToolExecutor(registry).execute("preview")
+row = build_tool_result_message("preview", raw, "call_1")
+history = [
+    {"role": "user", "content": "预览图片"},
+    {"role": "assistant", "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "preview", "arguments": "{}"}}
+    ]},
+    row,
+]
+with OpenAIClient(model="offline", api_mode="responses") as client:
+    request = client.build_responses_request_kwargs(history, tools=registry.get_definitions())
+assert [part["type"] for part in request["input"][-1]["output"]] == ["input_text", "input_image"]
 ```
 
----
+Anthropic 将图片放进 `tool_result` 内容，Gemini 将函数结果与图片块放在同一用户轮。Chat 工具消息仅保留文本并为非文本块写入省略提示。媒体数据本身不会经过文本脱敏，发送前由宿主确认可见范围。普通 JSON 即使带有 `content` 字段，也需要上述标记才能展开。MCP 原生结果和批量 `tool_call` 使用各自的结果包装，不能假定会恢复成上述图像块。
 
-下一步推荐阅读：[安全与审批体系](./security-and-approval.md) · [子智能体与终端沙箱](./subagents-and-terminals.md) · [完整 API 参考](./api-reference.md)
+## 3. 内置工具的使用边界
+
+| 入口 | 行为与限制 |
+| --- | --- |
+| `read_file`、`search_files` | 根目录来自 `workspace_dir` 及 `approval.workspace_roots`。配置后检查解析路径和符号链接入口。未配置时没有工作区包含检查。文本读取带行号，拒绝特定敏感文件、特殊设备和二进制文件。内容搜索可使用 `rg` 或 Python 回退路径 |
+| `write_file`、`patch` | 写入受审批策略控制。单文件写入使用临时文件替换，保留已有文件权限。`patch` 支持替换和 V4A 多文件补丁，先校验操作，失败时尝试回滚。检查返回的匹配策略、警告和回滚结果 |
+| `terminal`、`process_manage` | 前台和后台命令均使用终端后端。后台会话按任务归属管理，支持 `list`、`poll`、`log`、`wait`、`kill`、`write`、`submit`、`close`、`handoff`。`close` 关闭标准输入，终止进程使用 `kill` |
+| `execute_code` | 在宿主子进程执行 Python，默认 120 秒，最多 300 秒。`hermes_tools` 桥接仅提供已启用的文件工具和 `terminal`，每次脚本最多 50 次桥接调用。非本地终端后端默认拒绝宿主 Python，开启 `allow_host_code_execution` 前需评估宿主隔离 |
+| `skills_list`、`skill_view`、`skill_manage` | 指令正文整体读取，`skill_view` 不接受 `offset` 或 `limit`。`operations` 支持 `create`、`edit`、`patch`、`write_file`、`remove_file`、`delete`。编辑正文时保留未修改的附件 |
+| `memory`、`todo_list` | 记忆可使用 `list`、`read`、`search` 查询，写入支持 `add`、`patch`、`remove`、`write`、`append`。待办清单保存在独立的 `TodoStore` 中 |
+| `session_search` | 只检索所注入的存储。`ScopedSessionStore` 划分租户，同一租户内的成员可见范围由宿主在[存储视图](./persistence-skills-curator.md)统一限制 |
+| `clarify` | 支持单题或最多 5 题，单题最多 4 个选项。通过 `ClarifyHandler` 获取宿主答复 |
+| `delegate_task` | 可传单个任务或一批任务。`leaf` 与 `orchestrator` 的权限由委派策略控制。`output_schema` 用于检查子任务结果 |
+
+文件修改锁由同一注册表及其克隆共享。独立注册表、外部编辑器、终端和其他进程不会自动加入这把锁。共享工作目录时，参阅[单机多进程工作区协调](./local-sqlite-workers.md)。涉及执行环境和读写策略时，参阅[子智能体与终端](./subagents-and-terminals.md)、[安全与审批](./security-and-approval.md) 和[持久化与技能](./persistence-skills-curator.md)。
+
+## 4. 延迟工具发现
+
+当工具声明占用较多上下文时，设置 `AgentConfig(defer_tool_search=True, ...)`。这会让解析器采用 `ToolSearchConfig(enabled="on")`。默认保留内置工具，业务和 MCP 工具通常可以折叠。仅启用内置工具时，可能不会生成桥接声明。注册时用 `deferrable=False` 保持直接展示。底层 `defer_tools` 显式点名的工具优先折叠。延迟展示仅控制发送给模型的声明，权限应在工具集、钩子和处理器中控制。
+
+`ToolSearchConfig` 供底层组装函数和 `ToolExecutor` 使用。默认 `enabled="off"`。当前 `"auto"` 与 `"on"` 在存在可折叠声明时都会启用。`threshold_pct` 默认 5%，与 `listing_max_tokens` 默认 4,000 共同限制目录长度。目录附在 `tool_search` 的描述中，`listing="off"` 可省略它。
+
+| 模型调用 | 参数与结果 |
+| --- | --- |
+| `tool_search` | `queries` 最多 7 个查询，`limit` 默认 5，上限 25。结果中 `matches` 给出候选名，`loaded` 表示可直接调用。兼容单个 `query` |
+| `tool_describe` | `names` 最多 10 项，返回候选工具的描述与参数。直接展示的工具无需再查询 |
+| `tool_call` | `calls` 为含 `name` 和 `arguments` 的对象列表。仅可调用延迟工具。单项返回目标结果，多项返回 `results` 数组，需逐项检查 |
+
+搜索会拆分驼峰名称，对英语做 Snowball 词干处理，对连续汉字生成单字和相邻双字。匹配综合工具名称、说明、`search_hint`、动作词和 BM25 评分。`SearchLedger` 在每轮开始时重置。连续 3 个查询未发现新名称会收到提示，连续 6 个之后该轮后续搜索会被拒绝，出现新名称则清零。
+
+下面的例子展示底层组装与执行。搜索和执行都使用折叠前的完整目录，只有 `assembly.tool_defs` 用于发送给模型。
+
+```python
+import json
+from hermes_core.tools import (
+    SearchLedger, ToolExecutor, ToolRegistry, ToolSearchConfig, assemble_tool_defs,
+    resolve_tool_definitions,
+)
+
+registry = ToolRegistry()
+registry.register(
+    "orders_lookup", "orders",
+    {
+        "description": "查看订单状态",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "required": ["order_id"],
+        },
+    },
+    lambda args: {"order_id": args["order_id"], "status": "open"},
+)
+catalog = resolve_tool_definitions(registry)
+cfg = ToolSearchConfig(enabled="auto")
+assembly = assemble_tool_defs(catalog, registry=registry, context_length=128_000, config=cfg)
+assert assembly.activated and assembly.deferred_count == 1
+executor = ToolExecutor(registry, tool_search_config=cfg)
+ledger = SearchLedger()
+
+
+def call(name, args):
+    return json.loads(executor.execute(name, args, catalog=catalog, search_ledger=ledger))
+
+
+hits = call("tool_search", {"queries": ["订单状态"]})
+assert "orders_lookup" in hits["results"][0]["matches"]
+schema = call("tool_describe", {"names": ["orders_lookup"]})
+assert "order_id" in schema["tools"]["orders_lookup"]["parameters"]["required"]
+reply = call("tool_call", {"calls": [{"name": "orders_lookup", "arguments": {"order_id": "001"}}]})
+assert reply["status"] == "open"
+```
+
+更多细节见 [tool_search.py](../hermes_core/tools/tool_search.py) 与 [原生加速一致性测试](../tests/test_native_parity.py)。
+
+## 5. 接入 MCP
+
+`MCPServerConfig` 指定一个服务。配置传给 `AIAgent` 时只会创建管理器。进入 `with` 或 `async with` 后自动尝试连接，也可手动调用 `connect_mcp()` 或 `await aconnect_mcp()`。两种入口在正常返回后都会刷新 Agent 的工具定义。
+
+| 传输 | 配置 | 运行时行为 |
+| --- | --- | --- |
+| `stdio` | `command` 必填，按需提供 `args` 和 `env` | 由 MCP SDK 启动子进程。空 `env` 会转成 `None`，实际子进程环境还取决于 SDK |
+| `streamable_http` | `url` 必填，按需提供 `headers` | 优先向支持的 SDK 传入独立异步 HTTP 客户端，旧版接口使用地址、超时及请求头 |
+| `sse` | `url` 必填，按需提供 `headers` | 若 SDK 支持 `httpx_client_factory`，注入匹配的客户端工厂 |
+
+适配器自行构建的 MCP HTTP 客户端使用 `trust_env=False` 和 `follow_redirects=False`。SDK 兼容分支可能采用自身默认值。`timeout_seconds` 默认为 30 秒，首次打开、初始化和分页发现共用这个时限。单次工具调用另有相应超时。
+
+### 发现、筛选与调用
+
+服务端原始名称经小写化和字符清洗后生成 `mcp_<server>_<tool>`。过长名称截断并附加摘要，同一服务内的重复名称会加数字后缀。用 `MCPToolInfo.registered_name` 获取最终注册名。管理器把工具注册到 `mcp-<服务名>` 并添加服务名别名。某台服务发生名称冲突时，撤销该服务本次注册。
+
+`blocked_tools` 优先于 `allowed_tools`。两者支持原始名称和规范化名称的区分大小写通配匹配。`allowed_tools=None` 表示不设允许列表，空元组表示不允许任何工具。`MCPToolInfo.warnings` 记录描述扫描命中的规则。扫描告警和 `read_only`、`destructive`、`idempotent` 提示仅提供参考，宿主应自行实施授权和审批。
+
+`format_mcp_tool_result` 优先读取内容块，其次读取结构化结果，默认以 50,000 字符为正文截断预算。原生图像、音频块会转成文字说明。若需要把原始媒体交给模型，请让宿主工具显式构造第 2 节的多模态结果。
+
+下面仅定义连接函数。调用方提供实际服务地址、认证信息和模型路由后再运行。必需服务建议启用 `raise_on_error=True`，并单独确认所需工具已被发现。
+
+```python
+from hermes_core import AgentConfig, AIAgent, MCPServerConfig, ProviderConfig
+
+
+async def discover_tickets(url: str, token: str, route: ProviderConfig) -> list[str]:
+    service = MCPServerConfig(
+        name="tickets",
+        transport="streamable_http",
+        url=url,
+        headers={"Authorization": f"Bearer {token}"},
+        allowed_tools=("get_ticket", "list_tickets"),
+        timeout_seconds=15,
+    )
+    config = AgentConfig(provider=route, mcp_servers=(service,), enabled_toolsets=("mcp-tickets",))
+    agent = AIAgent(config)
+    try:
+        discovered = await agent.aconnect_mcp(raise_on_error=True)
+        tools = discovered["tickets"]
+        if not any(t.original_name == "get_ticket" for t in tools):
+            raise RuntimeError("缺少 get_ticket")
+        return [t.registered_name for t in tools if t.registered_name in agent.enabled_tool_names]
+    finally:
+        await agent.aclose()
+```
+
+### 连接生命周期
+
+- 默认 `raise_on_error=False`。服务连接失败时管理器记日志并为该服务返回空列表，继续连接其余服务。空列表也可能表示过滤后没有工具，可结合 `agent.mcp_manager.status()` 和日志判断。
+- 同步连接按需启动管理器私有事件循环线程。异步连接绑定调用方的事件循环。每个连接由同一个任务打开并退出传输及会话。必须在所属事件循环退出前完成清理，循环内使用 `await agent.aclose()` 或 `await manager.aclose_all()`。
+- `add_server(config)` 对相同配置不做改动。替换同名配置会下架原工具，创建待连接的新客户端。`remove_server(name)` 下架工具并安排关闭，`await aremove_server(name)` 可等待关闭完成。直接修改管理器后，还要在回合边界重新连接或调用 `agent.refresh_tools()`。
+- 发现过程支持不同 SDK 的分页参数。检测到重复游标时停止并报告错误。后台连接异常后，可以重新调用连接方法。子智能体默认不继承 MCP 工具，开启继承后使用受限的注册项，不会自行重开服务。
+
+实现和回归见 [MCP 客户端](../hermes_core/tools/mcp/client.py)、[连接管理器](../hermes_core/tools/mcp/manager.py)、[生命周期测试](../tests/test_mcp_lifecycle.py) 和 [stdio 集成测试](../tests/test_tools.py)。
+
+## 6. Hook 的调用时机与返回值
+
+通过 `AIAgent(config, hook_registry=hooks)` 注入 `HookRegistry`。同步与异步回调均按 `priority` 从小到大执行，同值按注册顺序。`register` 返回可重复调用的注销函数，`on` 可作装饰器，`unregister_owner` 一次移除某个所有者的全部注册。回调可声明需要的具名参数，或用 `**kwargs` 接收更多字段。
+
+| 钩子 | 调用时机与常用字段 |
+| --- | --- |
+| `on_session_start` | 初次创建、恢复或重置会话后，提供 `session_id`、`model`、`parent_session_id` |
+| `pre_llm_call` | 每轮开始、追加本轮用户消息之前。可用 `context` 追加用户上下文，或用 `action="block"` 阻断本轮 |
+| `post_llm_call` | 主回合成功收尾时，包含最终模型、`final_response`、`messages`、`usage` 与 `api_calls`。中途工具步骤和重试不会逐次触发 |
+| `pre_tool_call` | 注册工具通过入口检查后，处理器执行前。包含 `tool_name`、`args`、`ctx` 和各层调用标识 |
+| `post_tool_call` | 处理器返回、报错或被前置钩子阻断后。读取 `status`、`duration_ms`、`result`、`error`。参数解析失败、未知工具等早退路径可能不会触发 |
+| `pre_auxiliary_call` | 执行辅助模型前，包含 `task`、`model`、`message_count` 等 |
+| `post_auxiliary_call` | 辅助模型调用结束后，包含 `success`、`usage`、`duration_ms`、`error` |
+| `on_event` | 实例及回合的事件回调之后，接收 `event`。逐次用量看 `USAGE`，失败与中断看 `TURN_END` |
+| `on_session_end` | 重置旧会话或释放 Agent 资源时，提供会话标识与消息副本 |
+
+### 如何编写可复用的工具策略
+
+对普通注册工具，`pre_tool_call` 返回 `None` 或 `True` 放行。返回 `{"args": ...}` 会替换整份参数，后续钩子可以看到改写结果。返回 `{"action": "block", "message": "..."}` 会阻断调用。回调异常、配置的超时、非法非映射返回值和错误形状的参数替换会阻断执行。
+
+`tool_search` 和 `tool_describe` 以桥接工具名进入钩子，`tool_call` 以目标工具名执行。`ContextEngine` 工具有独立的派发路径，使用 `None` 放行和 `action="block"` 拒绝最容易保持一致。引擎路径收集钩子返回值后再应用修改，不能依赖与注册工具相同的参数改写链。
+
+```python
+import json
+from hermes_core import HookRegistry, ToolExecutionContext, ToolRegistry
+from hermes_core.tools import ToolExecutor
+
+hooks = HookRegistry(callback_timeout=2)
+seen = []
+
+
+@hooks.on("pre_tool_call", priority=10, owner="policy")
+def cap_rows(tool_name, args):
+    if tool_name == "lookup":
+        return {"args": {**args, "limit": min(int(args.get("limit", 20)), 20)}}
+
+
+@hooks.on("pre_tool_call", priority=20, owner="policy")
+def require_tenant(tool_name, ctx):
+    if tool_name == "lookup" and not ctx.metadata.get("tenant_id"):
+        return {"action": "block", "message": "缺少租户身份"}
+
+
+@hooks.on("post_tool_call", owner="metrics")
+def record(tool_name, status):
+    seen.append((tool_name, status))
+
+
+registry = ToolRegistry()
+registry.register("lookup", "orders", {"description": "查看订单列表"}, lambda args: args)
+ctx = ToolExecutionContext(registry=registry, hook_registry=hooks)
+executor = ToolExecutor(registry)
+assert executor.execute_detailed("lookup", {"limit": 500}, ctx).blocked
+ctx.metadata["tenant_id"] = "team-a"
+result = executor.execute_detailed("lookup", {"limit": 500}, ctx)
+assert json.loads(result.output) == {"limit": 20}
+assert seen == [("lookup", "blocked"), ("lookup", "ok")]
+assert hooks.unregister_owner("policy") == 2
+```
+
+`callback_timeout` 默认是 `None`。`pre_tool_call` 默认在出错时阻断，其他钩子的异常通常记录后跳过。注册工具的 `post_tool_call` 可以返回含字符串 `result` 的字典替换结果，替换值会再次检查长度。钩子能够接触原始参数和宿主协作者，替换值应由钩子自行脱敏。事件可能来自工具工作线程，宿主回调应尽快返回并保护共享状态。
+
+参阅 [HookRegistry](../hermes_core/runtime/hooks.py)、[ToolExecutor](../hermes_core/tools/executor.py)、[工具回归测试](../tests/test_tool_regressions.py) 和[与主分支的差异](./main-tracking.md)。
