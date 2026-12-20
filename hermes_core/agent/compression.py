@@ -476,9 +476,9 @@ class ContextCompressor(ContextEngine):
         usage: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
+        # The loop updates the context estimate for every individual response.
+        # A turn's cumulative billable usage can span many overlapping requests.
         self._turn_counter += 1
-        if usage:
-            self.update_from_response(usage)
 
     def estimate_tokens(self, messages: Sequence[dict[str, Any]]) -> int:
         return estimate_messages_tokens_rough(messages)
@@ -947,15 +947,11 @@ class ContextCompressor(ContextEngine):
         return assembled
 
     def clone_for_agent(self) -> ContextCompressor:
-        return ContextCompressor(
-            config=self.config,
-            model=self.model,
-            provider=self.provider,
-            context_length=self.context_length,
-            auxiliary_client=self.auxiliary_client,
-            redact_secrets=self._redact_secrets,
-            extra_secrets=self._extra_secrets,
-        )
+        # Borrow the injected client; all per-session counters and summary
+        # state are reset. Preserve overrides on specialized compressors.
+        clone = copy.copy(self)
+        clone.on_session_reset()
+        return clone
 
 
 __all__ = [

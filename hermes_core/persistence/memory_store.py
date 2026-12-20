@@ -11,6 +11,7 @@ import copy
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -142,6 +143,7 @@ class InMemorySessionStore(SessionStore):
                 return copy.deepcopy(existing)
             record = SessionRecord(
                 session_id=sid,
+                message_revision=0,
                 tenant_id=tenant_id,
                 messages=[],
                 system_prompt=system_prompt,
@@ -168,7 +170,36 @@ class InMemorySessionStore(SessionStore):
         if cloned.tool_call_count == 0 and cloned.messages:
             cloned.tool_call_count = _count_tool_calls(cloned.messages)
         with self._lock:
+            current = self._sessions.get((effective_tenant, cloned.session_id))
+            revision = (current.message_revision or 0) if current else 0
+            if cloned.message_revision is not None and cloned.message_revision != revision:
+                raise RuntimeError("Stale message revision")
+            cloned.message_revision = revision + 1
+            record.message_revision = cloned.message_revision
             self._sessions[(effective_tenant, cloned.session_id)] = cloned
+
+    def add_usage(self, session_id: str, usage: Mapping[str, int], *, tenant_id: str = "") -> None:
+        with self._lock:
+            rec = self._sessions[(tenant_id, session_id)]
+            rec.add_usage(usage)
+            rec.updated_at = time.time()
+
+    def update_prompt(
+        self,
+        session_id: str,
+        system_prompt: str,
+        *,
+        system_message: str | None = None,
+        tenant_id: str = "",
+    ) -> None:
+        with self._lock:
+            rec = self._sessions[(tenant_id, session_id)]
+            rec.system_prompt = system_prompt
+            if system_message is None:
+                rec.metadata.pop("_hermes_system_message", None)
+            else:
+                rec.metadata["_hermes_system_message"] = system_message
+            rec.updated_at = time.time()
 
     def append_message(
         self,
@@ -183,9 +214,10 @@ class InMemorySessionStore(SessionStore):
         with self._lock:
             rec = self._sessions.get(key)
             if rec is None:
-                rec = SessionRecord(session_id=session_id, tenant_id=tenant_id, created_at=now, updated_at=now)
+                rec = SessionRecord(session_id=session_id, tenant_id=tenant_id, created_at=now, updated_at=now, message_revision=0)
                 self._sessions[key] = rec
             rec.messages.append(msg)
+            rec.message_revision = (rec.message_revision or 0) + 1
             tc = msg.get("tool_calls")
             if isinstance(tc, list):
                 rec.tool_call_count += len(tc)
@@ -197,16 +229,20 @@ class InMemorySessionStore(SessionStore):
         messages: Sequence[Mapping[str, Any] | MessageRecord],
         *,
         tenant_id: str = "",
+        expected_revision: int | None = None,
     ) -> None:
         normalized = [normalize_message_dict(m) for m in messages]
         now = time.time()
         key = (tenant_id, session_id)
         with self._lock:
             rec = self._sessions.get(key)
+            if expected_revision is not None and (rec is None or rec.message_revision != expected_revision):
+                raise RuntimeError("Stale message revision")
             if rec is None:
-                rec = SessionRecord(session_id=session_id, tenant_id=tenant_id, created_at=now, updated_at=now)
+                rec = SessionRecord(session_id=session_id, tenant_id=tenant_id, created_at=now, updated_at=now, message_revision=0)
                 self._sessions[key] = rec
             rec.messages = normalized
+            rec.message_revision = (rec.message_revision or 0) + 1
             rec.tool_call_count = _count_tool_calls(normalized)
             rec.updated_at = now
 
@@ -495,12 +531,21 @@ def _atomic_write_text(dest: Path, content: str) -> None:
     """Atomically write UTF-8 text via a sibling temp file + ``os.replace``."""
     if dest.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink: {dest}")
+    mode = None
+    if dest.exists():
+        # Support files are exposed as normalized UTF-8 text. Leave unchanged
+        # bytes, line endings, BOM, executable bits and mtimes intact.
+        mode = stat.S_IMODE(dest.stat().st_mode)
+        if dest.read_text(encoding="utf-8-sig") == content:
+            return
     fd, tmp_name = tempfile.mkstemp(prefix=".skill-tmp-", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, dest)
     except Exception:
         try:
@@ -629,6 +674,8 @@ class DirectorySkillSource(SkillSource):
         collected: list[Path] = []
 
         def _scan(current: Path, ancestors: frozenset[tuple[int, int]]) -> None:
+            if current != skill_dir and (current / "SKILL.md").is_file():
+                return
             try:
                 st = os.lstat(current)
                 inode = (st.st_dev, st.st_ino)
@@ -662,8 +709,10 @@ class DirectorySkillSource(SkillSource):
             if top not in SKILL_SUPPORT_DIRS and path.suffix.lower() not in _SKILL_SUPPORT_EXTS:
                 continue
             try:
-                files[rel] = path.read_text(encoding="utf-8-sig", errors="replace")
-            except OSError:
+                text = path.read_text(encoding="utf-8-sig")
+                if "\x00" not in text:
+                    files[rel] = text
+            except OSError, UnicodeDecodeError:
                 continue
         return files
 
@@ -699,7 +748,7 @@ class DirectorySkillSource(SkillSource):
         version = str(frontmatter.get("version") or "").strip()
         files = self._load_support_files(skill_dir) if load_files else {}
 
-        return SkillDocument(
+        doc = SkillDocument(
             name=name,
             description=description,
             content=body,
@@ -710,6 +759,8 @@ class DirectorySkillSource(SkillSource):
             files=files,
             source_path=str(skill_md),
         )
+        doc._loaded_files = files.copy()
+        return doc
 
     def _discover_index(self) -> dict[str, tuple[Path, Path]]:
         """Map skill name -> ``(skill_md_path, root_dir)`` in root precedence order."""
@@ -772,6 +823,36 @@ class DirectorySkillSource(SkillSource):
             except OSError:
                 return None
 
+    def remove_skill_file(self, name: str, rel_path: str) -> bool:
+        """Explicitly remove one writable attachment, never infer deletions from a partial document."""
+        if self._writable_dir is None:
+            raise PermissionError("DirectorySkillSource has no writable_dir configured")
+        if _has_path_traversal(rel_path):
+            raise ValueError("Invalid skill support path")
+        relative = Path(rel_path.replace("\\", "/"))
+        if (
+            len(relative.parts) < 2
+            or relative.parts[0] not in SKILL_SUPPORT_DIRS
+            or relative.name.casefold() == "skill.md"
+        ):
+            raise ValueError("Expected a supporting file path")
+        with self._lock:
+            hit = self._discover_index().get(name)
+            if not hit or hit[1] != self._writable_dir:
+                return False
+            skill_dir = hit[0].parent
+            dest = skill_dir / relative
+            _assert_safe_write_target(dest, self._writable_dir)
+            if not dest.is_file():
+                return False
+            for parent in dest.parents:
+                if parent == skill_dir:
+                    break
+                if (parent / "SKILL.md").exists():
+                    raise ValueError("Refusing to modify a nested skill")
+            dest.unlink()
+            return True
+
     def save_skill(self, skill: SkillDocument) -> None:
         if self._writable_dir is None:
             raise PermissionError("DirectorySkillSource has no writable_dir configured")
@@ -785,19 +866,32 @@ class DirectorySkillSource(SkillSource):
         with self._lock:
             self._writable_dir.mkdir(parents=True, exist_ok=True)
             _assert_safe_write_target(skill_dir, self._writable_dir)
+            if skill.category and (target_dir / "SKILL.md").exists():
+                raise ValueError("A skill directory cannot also be a category")
+            if skill_dir.exists() and any(p.parent != skill_dir for p in skill_dir.rglob("SKILL.md")):
+                raise ValueError("A directory containing nested skills cannot be overwritten as a skill")
             skill_dir.mkdir(parents=True, exist_ok=True)
             skill_md = skill_dir / "SKILL.md"
             _assert_safe_write_target(skill_md, self._writable_dir)
-            _atomic_write_text(skill_md, render_skill_markdown(skill))
-
+            attachments: list[tuple[Path, str]] = []
             for rel_path, file_content in skill.files.items():
                 if _has_path_traversal(rel_path):
                     raise ValueError(f"Unsafe relative path in skill.files: {rel_path!r}")
                 dest = skill_dir / rel_path.replace("\\", "/").lstrip("/")
                 _assert_safe_write_target(dest, skill_dir)
+                if dest.name.casefold() == "skill.md":
+                    raise ValueError("A supporting file cannot be a skill manifest")
+                if skill.source_path == str(skill_md) and skill._loaded_files.get(rel_path) == file_content:
+                    continue
+                attachments.append((dest, file_content))
+
+            _atomic_write_text(skill_md, render_skill_markdown(skill))
+            for dest, file_content in attachments:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 _assert_safe_write_target(dest, skill_dir)
                 _atomic_write_text(dest, file_content)
+            if skill.source_path == str(skill_md):
+                skill._loaded_files = skill.files.copy()
 
     def delete_skill(self, name: str) -> bool:
         if self._writable_dir is None:
@@ -819,7 +913,11 @@ class DirectorySkillSource(SkillSource):
                 declared = str(fm.get("name") or "").strip() or skill_md.parent.name
                 if declared == name:
                     skill_dir = skill_md.parent
-                    if Path(os.path.realpath(skill_dir)) == writable_resolved:
+                    if Path(os.path.realpath(skill_dir)) == writable_resolved or any(
+                        p.parent != skill_dir for p in skill_dir.rglob("SKILL.md")
+                    ):
+                        # Legacy directories can double as a category. Never
+                        # recursively remove another skill or its attachments.
                         skill_md.unlink(missing_ok=True)
                     elif not _has_symlink_component(skill_dir, self._writable_dir) and _is_within_dir(
                         skill_dir, writable_resolved

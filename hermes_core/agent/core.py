@@ -60,7 +60,7 @@ from hermes_core.persistence.memory_store import (
 )
 from hermes_core.providers.base import LLMClient
 from hermes_core.providers.metadata import get_model_context_length
-from hermes_core.runtime.context import InterruptToken
+from hermes_core.runtime.context import InterruptToken, current_run_context
 from hermes_core.runtime.hooks import HookRegistry
 from hermes_core.runtime.protocols import (
     ApprovalHandler,
@@ -208,6 +208,10 @@ class AIAgent:
         self._state_lock = threading.RLock()
         self._turn_lock = threading.Lock()
         self._closed: bool = False
+        self._turn_running = False
+        self._active_turn_callback: EventCallback | None = None
+        self._persistence_errors: list[str] = []
+        self._message_revision: int | None = None
         self._current_turn_id: str = ""
         self._active_turn_token: InterruptToken | None = None
         self._pending_steers: list[str] = []
@@ -282,6 +286,7 @@ class AIAgent:
         )
         self._llm_client: LLMClient | None = llm_client
         self._fallback_clients: dict[int, LLMClient] = {}
+        self._using_fallback = False
 
         self._auxiliary_client: AuxiliaryClient = AuxiliaryClient(
             config,
@@ -339,7 +344,11 @@ class AIAgent:
         )
         if context_engine is not None:
             self.context_engine: ContextEngine = context_engine
-            if self.context_engine.context_length <= 0:
+            if self._spawn_depth and isinstance(context_engine, ContextCompressor):
+                # The cloned compressor and the child share one owned auxiliary client.
+                context_engine.auxiliary_client = self._auxiliary_client
+                context_engine.provider = config.provider.api_mode.value
+            if self._spawn_depth or self.context_engine.context_length <= 0:
                 self.context_engine.update_model(config.provider.model, resolved_ctx_len)
         else:
             self.context_engine = DefaultContextEngine(
@@ -451,16 +460,26 @@ class AIAgent:
 
     def _init_session(self) -> None:
         existing = self.session_store.get_session(self.session_id)
-        if existing is not None:
-            self._history = copy.deepcopy(existing.messages)
-            if existing.system_prompt:
-                self._cached_system_prompt = existing.system_prompt
-        else:
-            self.session_store.create_session(
+        if existing is None:
+            existing = self.session_store.create_session(
                 self.session_id,
                 model=self.config.provider.model,
                 parent_session_id=self._parent_session_id,
                 metadata=self.config.metadata,
+            )
+        self._message_revision = getattr(existing, "message_revision", None)
+        if existing is not None:
+            self._history = copy.deepcopy(existing.messages)
+            self._cached_system_prompt = existing.system_prompt or None
+            message = existing.metadata.get("_hermes_system_message")
+            self._session_system_message = message if isinstance(message, str) else None
+            self._session_usage.update(
+                prompt_tokens=existing.input_tokens,
+                completion_tokens=existing.output_tokens,
+                total_tokens=getattr(existing, "total_tokens", 0) or existing.input_tokens + existing.output_tokens,
+                cached_tokens=existing.cache_read_tokens,
+                cache_creation_tokens=existing.cache_write_tokens,
+                reasoning_tokens=existing.reasoning_tokens,
             )
 
         try:
@@ -476,12 +495,31 @@ class AIAgent:
                 parent_session_id=self._parent_session_id,
             )
 
+    def _record_persistence_error(self, operation: str, exc: Exception) -> None:
+        message = f"{operation}: {type(exc).__name__}"
+        if message not in self._persistence_errors:
+            self._persistence_errors.append(message)
+            logger.warning("Session persistence failed (%s)", message)
+
     def _emit_event(
         self,
         event: StreamEvent,
         *,
         extra_callback: EventCallback | None = None,
     ) -> None:
+        # Gate events originate in tool workers. Prefer their original run context
+        # over the current turn, which may have advanced after cancellation.
+        ctx = current_run_context()
+        if not event.turn_id and ctx is not None and ctx.session_id == self.session_id:
+            event = replace(event, turn_id=ctx.turn_id, iteration=ctx.iteration)
+        if not event.turn_id and self._current_turn_id:
+            event = replace(event, turn_id=self._current_turn_id)
+        if (event.turn_id and event.turn_id == self._current_turn_id
+                and (not event.session_id or event.session_id == self.session_id)):
+            if extra_callback is None:
+                extra_callback = self._active_turn_callback
+            if not event.session_id:
+                event = replace(event, session_id=self.session_id)
         if self.event_callback is not None:
             try:
                 self.event_callback(event)
@@ -635,6 +673,7 @@ class AIAgent:
         curator_review_handler: CuratorReviewHandler | CuratorReviewCallable | None = _UNSET,
         event_callback: EventCallback | None = _UNSET,
         llm_client: LLMClient | None = _UNSET,
+        _cancelled: threading.Event | None = None,
     ) -> AgentConfig:
         """Atomically hot-reconfigure this agent at a safe turn boundary.
 
@@ -645,6 +684,8 @@ class AIAgent:
         are never broken unexpectedly mid-session.
         """
         with self._turn_lock:
+            if _cancelled is not None and _cancelled.is_set():
+                return self.config
             if self._closed:
                 raise RuntimeError("AIAgent has been closed")
 
@@ -667,6 +708,10 @@ class AIAgent:
                 aux_dict = None
             if max_iterations is not None and isinstance(max_iterations, bool):
                 raise TypeError("max_iterations must be an int, not bool")
+            new_budget = IterationBudget(max_iterations) if max_iterations is not None else None
+            for field_name, value in (("system_prompt", system_prompt), ("system_prompt_append", system_prompt_append)):
+                if value is not _UNSET and value is not None and not isinstance(value, str):
+                    raise TypeError(f"{field_name} must be a string or None")
             if approval is not None and not isinstance(approval, ApprovalConfig):
                 raise TypeError(f"approval must be ApprovalConfig, got {type(approval).__name__}")
             if compression is not None and not isinstance(compression, CompressionConfig):
@@ -829,8 +874,8 @@ class AIAgent:
                 if event_callback is not _UNSET:
                     self.event_callback = event_callback
 
-                if max_iterations is not None and self._owns_iteration_budget:
-                    self.iteration_budget = IterationBudget(max_total=new_config.max_iterations)
+                if new_budget is not None and self._owns_iteration_budget:
+                    self.iteration_budget = new_budget
 
                 if refresh_prompt:
                     self._cached_system_prompt = None
@@ -873,30 +918,38 @@ class AIAgent:
         """Async wrapper executing :meth:`reconfigure` off the event loop so waiting on
         an in-flight turn never blocks concurrent coroutines.
         """
-        return await asyncio.to_thread(
-            self.reconfigure,
-            provider=provider,
-            fallback_providers=fallback_providers,
-            auxiliary_providers=auxiliary_providers,
-            max_iterations=max_iterations,
-            approval=approval,
-            compression=compression,
-            delegation=delegation,
-            skill_curator=skill_curator,
-            redact_secrets=redact_secrets,
-            extra_secrets_to_redact=extra_secrets_to_redact,
-            system_prompt=system_prompt,
-            system_prompt_append=system_prompt_append,
-            enabled_toolsets=enabled_toolsets,
-            disabled_toolsets=disabled_toolsets,
-            defer_tool_search=defer_tool_search,
-            refresh_prompt=refresh_prompt,
-            approval_handler=approval_handler,
-            clarify_handler=clarify_handler,
-            curator_review_handler=curator_review_handler,
-            event_callback=event_callback,
-            llm_client=llm_client,
-        )
+        # Cancelling to_thread only detaches the waiter. A pending worker
+        # must also check cancellation once it reaches the turn boundary.
+        cancelled = threading.Event()
+        try:
+            return await asyncio.to_thread(
+                self.reconfigure,
+                _cancelled=cancelled,
+                provider=provider,
+                fallback_providers=fallback_providers,
+                auxiliary_providers=auxiliary_providers,
+                max_iterations=max_iterations,
+                approval=approval,
+                compression=compression,
+                delegation=delegation,
+                skill_curator=skill_curator,
+                redact_secrets=redact_secrets,
+                extra_secrets_to_redact=extra_secrets_to_redact,
+                system_prompt=system_prompt,
+                system_prompt_append=system_prompt_append,
+                enabled_toolsets=enabled_toolsets,
+                disabled_toolsets=disabled_toolsets,
+                defer_tool_search=defer_tool_search,
+                refresh_prompt=refresh_prompt,
+                approval_handler=approval_handler,
+                clarify_handler=clarify_handler,
+                curator_review_handler=curator_review_handler,
+                event_callback=event_callback,
+                llm_client=llm_client,
+            )
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     def _reconstruct_static_prefix(self, cached_prompt: str, *, system_message: str | None = None) -> str:
         """Reconstruct the cacheable static prefix when resuming a persisted session."""
@@ -927,6 +980,25 @@ class AIAgent:
                 return cached_prompt[:idx]
         return cached_prompt
 
+    def _save_system_prompt(self, prompt: str) -> None:
+        try:
+            update = getattr(self.session_store, "update_prompt", None)
+            if callable(update):
+                update(self.session_id, prompt, system_message=self._session_system_message)
+                return
+            # Backward compatibility for third-party duck-typed stores.
+            rec = self.session_store.get_session(self.session_id)
+            if rec is None:
+                raise LookupError("Missing session for prompt update")
+            rec.system_prompt = prompt
+            if self._session_system_message is not None:
+                rec.metadata["_hermes_system_message"] = self._session_system_message
+            else:
+                rec.metadata.pop("_hermes_system_message", None)
+            self.session_store.save_session(rec)
+        except Exception as exc:
+            self._record_persistence_error("update_prompt", exc)
+
     def _ensure_system_prompt(self, *, system_message: str | None = None) -> str:
         """Build the byte-stable system prompt ONCE per session; never rebuild mid-conversation."""
         with self._state_lock:
@@ -954,20 +1026,16 @@ class AIAgent:
             )
             self._cached_system_prompt = full_prompt
             self._static_system_prefix = static_prefix
-            try:
-                rec = self.session_store.get_session(self.session_id)
-                if rec is not None and rec.system_prompt != full_prompt:
-                    rec.system_prompt = full_prompt
-                    self.session_store.save_session(rec)
-            except Exception:
-                logger.debug("Could not persist system_prompt to SessionStore", exc_info=True)
+            self._save_system_prompt(full_prompt)
             return full_prompt
 
     def _refresh_system_prompt_after_compression(self, *, system_message: str | None = None) -> str:
         """Refresh system prompt strictly at a context-compression boundary (the ONE allowed exception)."""
         with self._state_lock:
-            self._ensure_tools_resolved()
-            effective_sys = system_message if system_message is not None else self._session_system_message
+            self._ensure_tools_resolved(force=True)
+            if system_message is not None:
+                self._session_system_message = system_message
+            effective_sys = self._session_system_message
             full_prompt, static_prefix = build_system_prompt(
                 self.config,
                 valid_tool_names=self._enabled_tool_names,
@@ -981,13 +1049,7 @@ class AIAgent:
             )
             self._cached_system_prompt = full_prompt
             self._static_system_prefix = static_prefix
-            try:
-                rec = self.session_store.get_session(self.session_id)
-                if rec is not None:
-                    rec.system_prompt = full_prompt
-                    self.session_store.save_session(rec)
-            except Exception:
-                pass
+            self._save_system_prompt(full_prompt)
             return full_prompt
 
     # ── Provider route client management ─────────────────────────────────────
@@ -1050,6 +1112,24 @@ class AIAgent:
         )
         return result.final_response
 
+    def _begin_turn(self, event_callback: EventCallback | None) -> None:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("AIAgent has been closed")
+            if self._owns_iteration_budget:
+                self.iteration_budget = IterationBudget(max_total=self.config.max_iterations)
+            self._search_ledger = SearchLedger()
+            self._persistence_errors.clear()
+            self._active_turn_callback = event_callback
+            self._turn_running = True
+
+    def _end_turn(self) -> bool:
+        """Unbind turn callbacks and claim any teardown deferred by close()."""
+        with self._state_lock:
+            self._active_turn_callback = None
+            self._turn_running = False
+            return self._closed
+
     def run_conversation(
         self,
         user_message: str,
@@ -1061,20 +1141,19 @@ class AIAgent:
     ) -> TurnResult:
         """Run one full synchronous agent turn and return a :class:`TurnResult`."""
         with self._turn_lock:
-            if self._closed:
-                raise RuntimeError("AIAgent has been closed")
-            # Reset default per-turn iteration budget and tool-search miss ledger
-            if self._owns_iteration_budget:
-                self.iteration_budget = IterationBudget(max_total=self.config.max_iterations)
-            self._search_ledger = SearchLedger()
-            return run_turn_loop(
-                self,
-                user_message,
-                conversation_history=conversation_history,
-                system_message=system_message,
-                task_id=task_id,
-                event_callback=event_callback,
-            )
+            self._begin_turn(event_callback)
+            try:
+                return run_turn_loop(
+                    self,
+                    user_message,
+                    conversation_history=conversation_history,
+                    system_message=system_message,
+                    task_id=task_id,
+                    event_callback=event_callback,
+                )
+            finally:
+                if self._end_turn():
+                    self._release_resources()
 
     @contextlib.asynccontextmanager
     async def _aturn_lock(self) -> AsyncIterator[None]:
@@ -1106,21 +1185,23 @@ class AIAgent:
     ) -> TurnResult:
         """Execute a turn natively on the event loop while honoring ``_turn_lock`` serialization."""
         async with self._aturn_lock():
+            self._begin_turn(event_callback)
             if _acquired_flag is not None:
                 _acquired_flag[0] = True
-            if self._closed:
-                raise RuntimeError("AIAgent has been closed")
-            if self._owns_iteration_budget:
-                self.iteration_budget = IterationBudget(max_total=self.config.max_iterations)
-            self._search_ledger = SearchLedger()
-            return await arun_turn_loop(
-                self,
-                user_message,
-                conversation_history=conversation_history,
-                system_message=system_message,
-                task_id=task_id,
-                event_callback=event_callback,
-            )
+            try:
+                return await arun_turn_loop(
+                    self,
+                    user_message,
+                    conversation_history=conversation_history,
+                    system_message=system_message,
+                    task_id=task_id,
+                    event_callback=event_callback,
+                )
+            finally:
+                if _acquired_flag is not None:
+                    _acquired_flag[0] = False
+                if self._end_turn():
+                    await self._arelease_resources()
 
     async def arun_conversation(
         self,
@@ -1204,6 +1285,11 @@ class AIAgent:
             target = copy.deepcopy(messages) if messages is not None else self.history
             if not target:
                 return []
+            if messages is not None:
+                # An explicit transcript is a detached operation. It must not
+                # replace the active prompt, compression history or session rows.
+                engine = self.context_engine.clone_for_agent()
+                return engine.compress(target, focus_topic=focus_topic, force=force)
             compacted, _did = _perform_compression(
                 self,
                 target,
@@ -1215,9 +1301,8 @@ class AIAgent:
                 focus_topic=focus_topic,
                 system_message=system_message,
             )
-            if messages is None:
-                with self._state_lock:
-                    self._history = copy.deepcopy(compacted)
+            with self._state_lock:
+                self._history = copy.deepcopy(compacted)
             return compacted
 
     def curate_skills(
@@ -1260,7 +1345,7 @@ class AIAgent:
     def _claim_auto_curation_snapshot(self) -> list[dict[str, Any]] | None:
         """Atomically claim the current transcript for session-end curation at most once."""
         with self._state_lock:
-            if self._closed or self._spawn_depth > 0:
+            if self._spawn_depth > 0:
                 return None
             cfg = self.config.skill_curator
             if not (cfg.enabled and cfg.auto_on_session_end):
@@ -1303,6 +1388,8 @@ class AIAgent:
     def reset_session(self, new_session_id: str | None = None) -> str:
         """Close out the current session cleanly and begin a fresh session ID."""
         with self._turn_lock:
+            if self._closed:
+                raise RuntimeError("AIAgent has been closed")
             self._auto_curate_on_session_end()
             if self.hook_registry.has_hooks("on_session_end"):
                 self.hook_registry.fire(
@@ -1324,6 +1411,8 @@ class AIAgent:
                 self._cached_system_prompt = None
                 self._static_system_prefix = ""
                 self._session_system_message = None
+                self._tools_resolved = False
+                self._persistence_errors.clear()
                 self._pending_steers.clear()
                 self._file_state.clear()
                 self._todo_store.clear()
@@ -1364,13 +1453,27 @@ class AIAgent:
 
     # ── Teardown & context managers ──────────────────────────────────────────
 
-    def close(self) -> None:
-        """Idempotently release all agent-owned resources (subagents, processes, MCP, clients)."""
-        self._auto_curate_on_session_end()
+    def _begin_close(self) -> bool:
+        """Close admission immediately. Only the active turn may release its resources."""
         with self._state_lock:
             if self._closed:
-                return
+                return False
             self._closed = True
+            active = self._turn_running
+        if active:
+            # The caller may itself be an event callback, tool worker, or a
+            # thread needed to unblock an injected client. Never join it here.
+            self.interrupt("Agent closing", hard_cancel=True)
+        return not active
+
+    def close(self) -> None:
+        """Stop admission and cancel any live turn, deferring cleanup until it unwinds."""
+        if self._begin_close():
+            self._auto_curate_on_session_end()
+            self._release_resources()
+
+    def _release_resources(self) -> None:
+        with self._state_lock:
             children = list(self._active_children)
             owned_clients: list[LLMClient] = list(self._fallback_clients.values())
             if self._owns_llm_client and self._llm_client is not None:
@@ -1434,14 +1537,22 @@ class AIAgent:
                 logger.debug("SessionStore.close() failed", exc_info=True)
 
     async def aclose(self) -> None:
-        """Async teardown running session-end curation and disconnecting MCP before closing resources."""
-        await self._aauto_curate_on_session_end()
-        if self._mcp_manager is not None:
+        """Cancel a live turn or close idle resources on their owning loop."""
+        if self._begin_close():
             try:
-                await self._mcp_manager.aclose_all()
-            except Exception:
-                logger.debug("MCPClientManager.aclose_all() failed", exc_info=True)
-        self.close()
+                await self._aauto_curate_on_session_end()
+            finally:
+                await self._arelease_resources()
+
+    async def _arelease_resources(self) -> None:
+        try:
+            if self._mcp_manager is not None:
+                try:
+                    await self._mcp_manager.aclose_all()
+                except Exception:
+                    logger.debug("MCPClientManager.aclose_all() failed", exc_info=True)
+        finally:
+            self._release_resources()
 
     def __enter__(self) -> AIAgent:
         if self._mcp_manager is not None:

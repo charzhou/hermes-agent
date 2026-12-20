@@ -13,30 +13,40 @@ in-flight conversation:
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from hermes_core.agent.compression import ContextCompressor
 from hermes_core.agent.iteration_budget import allows_another_model_call
 from hermes_core.agent.loop import (
+    _GRACE_INSTRUCTION,
     _MAX_EMPTY_RESPONSE_RETRIES,
     _MAX_OVERFLOW_RECOVERIES_PER_ITER,
+    _MAX_PARALLEL_TOOL_WORKERS,
     _MAX_TRUNCATION_CONTINUATIONS,
     _SEQUENTIAL_TOOLS,
     TurnResult,
-    _accumulate_usage,
+    _activate_route,
+    _AttemptEvents,
     _collect_prior_tool_call_ids,
     _empty_usage_totals,
-    _perform_compression,
+    _finish_compression,
+    _finish_text,
+    _incomplete_turn,
     _persist_message,
+    _persistence_metadata,
+    _plan_compression,
     _prepare_wire_request,
+    _record_response,
     _redact_value,
     _safe_redact,
     _sync_provider_block_tool_ids,
     _sync_session_messages,
-    _sync_session_usage,
 )
 from hermes_core.agent.message_flow import (
     build_tool_result_message,
@@ -75,6 +85,51 @@ if TYPE_CHECKING:
     from hermes_core.agent.core import AIAgent
 
 logger = logging.getLogger(__name__)
+
+
+async def _aperform_compression(
+    agent: AIAgent,
+    messages: list[dict[str, Any]],
+    **kwargs: Any,
+) -> tuple[list[dict[str, Any]], bool]:
+    plan = _plan_compression(agent, messages, **kwargs)
+    engine = agent.context_engine
+    # Compression mutates the default engine's counters and summary even if
+    # the awaiting task is cancelled. Isolate that state until the await returns.
+    if isinstance(engine, ContextCompressor):
+        plan.engine = copy.copy(engine)
+    try:
+        compressed = await asyncio.to_thread(plan.engine.compress, messages, **plan.kwargs)
+    except asyncio.CancelledError:
+        plan.emit(
+            StreamEvent(
+                type=EventType.COMPRESSION_END,
+                session_id=plan.session_id,
+                turn_id=plan.turn_id,
+                iteration=plan.iteration,
+                data={"compressed": False, "cancelled": True},
+            )
+        )
+        raise
+    result, changed = _finish_compression(agent, plan, messages, compressed)
+    if (
+        plan.engine is not engine
+        and not agent.interrupt_token.is_set()
+        and not agent._closed
+        and agent.context_engine is engine
+        and agent.session_id == plan.session_id
+        and (changed or plan.engine.compression_count == plan.before_count)
+    ):
+        for key in (
+            "compression_count",
+            "last_prompt_tokens",
+            "_previous_summary",
+            "_summary_failure_count",
+            "_summary_cooldown_until_turn",
+            "_last_used_fallback",
+        ):
+            setattr(engine, key, getattr(plan.engine, key))
+    return result, changed
 
 
 async def _async_interruptible_sleep(
@@ -238,7 +293,7 @@ async def _aexecute_tool_batch(
                 status = "blocked"
             else:
                 try:
-                    raw_out = str(agent.context_engine.handle_tool_call(tc.name, ce_args))
+                    raw_out = str(await asyncio.to_thread(agent.context_engine.handle_tool_call, tc.name, ce_args))
                     output = _safe_redact(agent, raw_out)
                     status = "ok"
                     err_msg = None
@@ -315,8 +370,14 @@ async def _aexecute_tool_batch(
             results.append(await _run_one(tc))
         return results
 
+    capacity = asyncio.Semaphore(_MAX_PARALLEL_TOOL_WORKERS)
+
+    async def _bounded(tc: ToolCall) -> tuple[ToolCall, str, str]:
+        async with capacity:
+            return await _run_one(tc)
+
     raw_results = await asyncio.gather(
-        *(_run_one(tc) for tc in tool_calls),
+        *(_bounded(tc) for tc in tool_calls),
         return_exceptions=True,
     )
     ordered: list[tuple[ToolCall, str, str]] = []
@@ -352,6 +413,7 @@ async def _acall_model_with_resilience(
 
     did_compress = False
     role_repairs = 0
+    previous: _AttemptEvents | None = None
 
     while route_idx < len(routes):
         provider_cfg = routes[route_idx]
@@ -365,51 +427,25 @@ async def _acall_model_with_resilience(
             if turn_token.is_set():
                 return None, messages, did_compress, turn_token.reason or "Interrupted", "interrupted"
 
+            continuation = state.get("continuation")
             wire_msgs, wire_tools, extra_body, cache_enabled, cache_ttl = _prepare_wire_request(
                 agent,
-                messages,
+                messages + continuation if continuation else messages,
                 tools=tools,
                 provider_cfg=provider_cfg,
             )
 
+            if state.get("grace_turn"):
+                wire_msgs.append({"role": "user", "content": _GRACE_INSTRUCTION})
+                repair_message_sequence(wire_msgs)
             eff_max_tokens = clamped_max_tokens if clamped_max_tokens is not None else provider_cfg.max_output_tokens
             active_model = provider_cfg.model or getattr(client, "model", "")
-
-            def _on_text(chunk: str) -> None:
-                if chunk:
-                    emit(
-                        StreamEvent(
-                            type=EventType.TEXT_DELTA,
-                            session_id=agent.session_id,
-                            turn_id=turn_id,
-                            iteration=iteration,
-                            text=chunk,
-                        )
-                    )
-
-            def _on_thinking(chunk: str) -> None:
-                if chunk:
-                    emit(
-                        StreamEvent(
-                            type=EventType.THINKING_DELTA,
-                            session_id=agent.session_id,
-                            turn_id=turn_id,
-                            iteration=iteration,
-                            text=chunk,
-                        )
-                    )
-
-            def _on_tool_start(name: str) -> None:
-                if name:
-                    emit(
-                        StreamEvent(
-                            type=EventType.STATUS,
-                            session_id=agent.session_id,
-                            turn_id=turn_id,
-                            iteration=iteration,
-                            data={"phase": "tool_call_streaming", "tool_name": name},
-                        )
-                    )
+            callbacks = _AttemptEvents(
+                agent, turn_id, iteration, previous.number + 1 if previous else 1, active_model, turn_token, emit
+            )
+            if previous is not None and previous.sent_delta:
+                callbacks.reset()
+            previous = callbacks
 
             try:
                 response = await client.acomplete(
@@ -420,9 +456,9 @@ async def _acall_model_with_resilience(
                     temperature=provider_cfg.temperature,
                     reasoning_effort=provider_cfg.reasoning_effort,
                     stream=True,
-                    on_text_delta=_on_text,
-                    on_thinking_delta=_on_thinking,
-                    on_tool_call_start=_on_tool_start,
+                    on_text_delta=callbacks.text,
+                    on_thinking_delta=callbacks.thinking,
+                    on_tool_call_start=callbacks.tool,
                     is_interrupted=turn_token.is_set,
                     prompt_cache=cache_enabled,
                     cache_ttl=cache_ttl,
@@ -433,14 +469,15 @@ async def _acall_model_with_resilience(
                     timeout=provider_cfg.request_timeout,
                     stream_stale_timeout=provider_cfg.stream_stale_timeout,
                 )
-                if turn_token.is_set():
-                    return None, messages, did_compress, turn_token.reason or "Interrupted", "interrupted"
+                callbacks.active = False
+                state["model"] = response.model or active_model
                 state["route_idx"] = route_idx
                 return response, messages, did_compress, None, None
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                callbacks.active = False
                 if turn_token.is_set():
                     return None, messages, did_compress, turn_token.reason or "Interrupted", "interrupted"
 
@@ -465,7 +502,7 @@ async def _acall_model_with_resilience(
                 if is_output_cap_error(raw_err):
                     avail_out = parse_available_output_tokens_from_error(raw_err)
                     if avail_out is not None and avail_out >= 256:
-                        if clamped_max_tokens is None or avail_out < clamped_max_tokens:
+                        if attempt + 1 < max_attempts and (clamped_max_tokens is None or avail_out < clamped_max_tokens):
                             clamped_max_tokens = avail_out
                             attempt += 1
                             continue
@@ -484,8 +521,7 @@ async def _acall_model_with_resilience(
                     tighter = get_context_length_from_provider_error(raw_err, ctx_len)
                     if tighter is not None:
                         agent.context_engine.update_model(active_model, tighter)
-                    messages, compacted = await asyncio.to_thread(
-                        _perform_compression,
+                    messages, compacted = await _aperform_compression(
                         agent,
                         messages,
                         turn_id=turn_id,
@@ -545,12 +581,7 @@ async def _acall_model_with_resilience(
                             },
                         )
                     )
-                    next_ctx = get_model_context_length(
-                        next_cfg.model,
-                        provider=next_cfg.api_mode.value,
-                        config_context_length=next_cfg.context_length,
-                    )
-                    agent.context_engine.update_model(next_cfg.model, next_ctx)
+                    _activate_route(agent, next_cfg, fallback=True)
                     break
 
                 safe_msg = _safe_redact(agent, classified.message or f"{type(exc).__name__}: {exc}")
@@ -578,6 +609,8 @@ async def arun_turn_loop(
     agent._active_turn_token = turn_token
 
     def _emit(event: StreamEvent) -> None:
+        if event.type is EventType.TURN_END and agent._persistence_errors:
+            event = replace(event, data={**event.data, **_persistence_metadata(agent)})
         agent._emit_event(event, extra_callback=event_callback)
 
     run_meta = dict(agent.config.metadata)
@@ -599,6 +632,8 @@ async def arun_turn_loop(
 
     with bind_run_context(run_ctx):
         try:
+            if agent._using_fallback:
+                _activate_route(agent, agent.config.provider, fallback=False)
             system_prompt = agent._ensure_system_prompt(system_message=system_message)
 
             if conversation_history is not None:
@@ -639,6 +674,7 @@ async def arun_turn_loop(
                     )
                 )
                 return TurnResult(
+                    metadata=_persistence_metadata(agent),
                     final_response="",
                     messages=messages,
                     api_calls=0,
@@ -685,6 +721,7 @@ async def arun_turn_loop(
                     )
                 )
                 return TurnResult(
+                    metadata=_persistence_metadata(agent),
                     final_response="",
                     messages=messages,
                     api_calls=0,
@@ -699,18 +736,17 @@ async def arun_turn_loop(
 
             budget = agent.iteration_budget
             max_iter = agent.config.max_iterations
-            grace_used = False
+            grace_ready = False
             iteration = 0
             empty_retries = 0
             truncation_continuations = 0
-            truncation_start_idx: int | None = None
             accumulated_truncation_text = ""
 
             while allows_another_model_call(
                 api_calls,
                 max_iter,
                 budget,
-                grace_call=(not grace_used),
+                grace_call=grace_ready,
             ):
                 if turn_token.is_set():
                     close_interrupted_tool_sequence(messages, stopped=True)
@@ -730,6 +766,7 @@ async def arun_turn_loop(
                         )
                     )
                     return TurnResult(
+                        metadata=_persistence_metadata(agent),
                         final_response=accumulated_truncation_text,
                         messages=messages,
                         api_calls=api_calls,
@@ -744,23 +781,11 @@ async def arun_turn_loop(
                         pending_steer=agent._drain_pending_steers(),
                     )
 
-                is_grace_turn = budget.exhausted or api_calls >= max_iter
-                if is_grace_turn:
-                    grace_used = True
-                    grace_msg = {
-                        "role": "user",
-                        "content": (
-                            "[Iteration budget reached. Do not call any more tools. "
-                            "Provide your concise final summary of progress, completed work, "
-                            "and any remaining next steps.]"
-                        ),
-                    }
-                    messages.append(grace_msg)
-                    repair_message_sequence(messages)
-                else:
-                    if not budget.consume(1):
-                        is_grace_turn = True
-                        grace_used = True
+                is_grace_turn = api_calls >= max_iter or not budget.consume(1)
+                if is_grace_turn and not grace_ready:
+                    break
+                route_state["grace_turn"] = is_grace_turn
+                grace_ready = False
 
                 iteration += 1
                 run_ctx.iteration = iteration
@@ -785,8 +810,7 @@ async def arun_turn_loop(
                     except Exception:
                         logger.debug("context_engine.should_compress failed", exc_info=True)
                     if should_comp:
-                        messages, compacted = await asyncio.to_thread(
-                            _perform_compression,
+                        messages, compacted = await _aperform_compression(
                             agent,
                             messages,
                             turn_id=turn_id,
@@ -811,6 +835,16 @@ async def arun_turn_loop(
                     state=route_state,
                 )
                 did_compress = did_compress or call_compressed
+
+                if response is not None:
+                    api_calls += 1
+                    _record_response(agent, response, turn_usage, route_state, turn_id, iteration, _emit)
+                    finish_reason = normalize_finish_reason(response.finish_reason)
+                    # Incomplete calls must never reach even custom handlers.
+                    if response.has_tool_calls and (is_grace_turn or finish_reason not in {"stop", "tool_calls"}):
+                        response = None
+                        err_msg = "Tool call did not complete or was returned after the tool budget ended."
+                        failure_reason = "incomplete_tool_call"
 
                 if response is None or turn_token.is_set():
                     interrupted_now = failure_reason == "interrupted" or turn_token.is_set()
@@ -850,6 +884,7 @@ async def arun_turn_loop(
                         )
                     )
                     return TurnResult(
+                        metadata=_persistence_metadata(agent),
                         final_response=accumulated_truncation_text,
                         messages=messages,
                         api_calls=api_calls,
@@ -865,31 +900,11 @@ async def arun_turn_loop(
                         pending_steer=agent._drain_pending_steers(),
                     )
 
-                api_calls += 1
-
-                usage_dict = response.usage.to_dict()
-                _accumulate_usage(turn_usage, usage_dict)
-                agent._record_usage(usage_dict)
-                try:
-                    agent.context_engine.update_from_response(usage_dict)
-                except Exception:
-                    logger.debug("context_engine.update_from_response failed", exc_info=True)
-                _emit(
-                    StreamEvent(
-                        type=EventType.USAGE,
-                        session_id=agent.session_id,
-                        turn_id=turn_id,
-                        iteration=iteration,
-                        usage=usage_dict,
-                    )
-                )
-
-                finish_reason = normalize_finish_reason(response.finish_reason)
-
-                if response.has_tool_calls and not is_grace_turn:
+                if response.has_tool_calls:
+                    grace_ready = True
                     empty_retries = 0
                     truncation_continuations = 0
-                    truncation_start_idx = None
+                    route_state.pop("continuation", None)
                     accumulated_truncation_text = ""
 
                     assistant_msg = response.to_assistant_message()
@@ -959,7 +974,7 @@ async def arun_turn_loop(
                 unstripped_text = strip_internal_markup(strip_think_blocks(raw_text))
                 cleaned_text = unstripped_text.strip()
 
-                if not cleaned_text and not is_grace_turn and empty_retries < _MAX_EMPTY_RESPONSE_RETRIES:
+                if not cleaned_text and finish_reason == "stop" and not is_grace_turn and empty_retries < _MAX_EMPTY_RESPONSE_RETRIES:
                     empty_retries += 1
                     api_calls = max(0, api_calls - 1)
                     budget.refund(1)
@@ -979,10 +994,8 @@ async def arun_turn_loop(
                     and cleaned_text
                     and not is_grace_turn
                     and truncation_continuations < _MAX_TRUNCATION_CONTINUATIONS
-                    and allows_another_model_call(api_calls, max_iter, budget, grace_call=(not grace_used))
+                    and allows_another_model_call(api_calls, max_iter, budget)
                 ):
-                    if truncation_start_idx is None:
-                        truncation_start_idx = len(messages)
                     truncation_continuations += 1
                     accumulated_truncation_text = (
                         f"{accumulated_truncation_text}{unstripped_text}"
@@ -991,12 +1004,11 @@ async def arun_turn_loop(
                     )
                     partial_msg = response.to_assistant_message()
                     partial_msg["content"] = cleaned_text
-                    messages.append(partial_msg)
                     cont_msg = {
                         "role": "user",
                         "content": "Your previous response was cut off due to length. Continue directly from where you stopped.",
                     }
-                    messages.append(cont_msg)
+                    route_state.setdefault("continuation", []).extend((partial_msg, cont_msg))
                     _emit(
                         StreamEvent(
                             type=EventType.STATUS,
@@ -1013,16 +1025,29 @@ async def arun_turn_loop(
                     if accumulated_truncation_text
                     else cleaned_text
                 )
-                assistant_final = response.to_assistant_message()
-                assistant_final["content"] = final_text
-                assistant_final.pop("tool_calls", None)
-                if truncation_start_idx is not None:
-                    messages[truncation_start_idx:] = [assistant_final]
-                    _sync_session_messages(agent, messages)
-                    truncation_start_idx = None
-                else:
-                    messages.append(assistant_final)
-                    _persist_message(agent, assistant_final)
+                assistant_final = _finish_text(response, final_text, merged=bool(accumulated_truncation_text))
+                incomplete = finish_reason in {"length", "content_filter", "failed", "cancelled", "incomplete"}
+                reason = finish_reason if incomplete else ("empty_response" if not cleaned_text else None)
+                if reason:
+                    if final_text:
+                        messages.append(assistant_final)
+                        _persist_message(agent, assistant_final)
+                    return _incomplete_turn(
+                        agent,
+                        messages,
+                        final_text=final_text,
+                        reason=reason,
+                        finish_reason=finish_reason,
+                        turn_id=turn_id,
+                        iteration=iteration,
+                        api_calls=api_calls,
+                        turn_usage=turn_usage,
+                        did_compress=did_compress,
+                        emit=_emit,
+                    )
+                route_state.pop("continuation", None)
+                messages.append(assistant_final)
+                _persist_message(agent, assistant_final)
 
                 can_honor_late_steer = (
                     not is_grace_turn
@@ -1037,7 +1062,6 @@ async def arun_turn_loop(
                                 _persist_message(agent, messages[-1])
                             accumulated_truncation_text = ""
                             truncation_continuations = 0
-                            truncation_start_idx = None
                             continue
                     remaining_steers: list[str] = []
                 else:
@@ -1045,7 +1069,6 @@ async def arun_turn_loop(
 
                 with agent._state_lock:
                     agent._history = clone_message_for_send(messages)
-                _sync_session_usage(agent, turn_usage)
 
                 try:
                     agent.context_engine.on_turn_complete(messages, usage=turn_usage)
@@ -1057,7 +1080,7 @@ async def arun_turn_loop(
                         "post_llm_call",
                         session_id=agent.session_id,
                         turn_id=turn_id,
-                        model=agent.config.provider.model,
+                        model=route_state["model"],
                         final_response=final_text,
                         messages=clone_message_for_send(messages),
                         usage=dict(turn_usage),
@@ -1093,12 +1116,17 @@ async def arun_turn_loop(
                     usage=turn_usage,
                     compressed=did_compress,
                     pending_steer=remaining_steers,
-                    metadata={"grace_turn": is_grace_turn, "finish_reason": finish_reason},
+                    metadata={
+                        "grace_turn": is_grace_turn,
+                        "finish_reason": finish_reason,
+                        "model": route_state["model"],
+                        "route_index": route_state["route_idx"],
+                        **_persistence_metadata(agent),
+                    },
                 )
 
             with agent._state_lock:
                 agent._history = clone_message_for_send(messages)
-            _sync_session_usage(agent, turn_usage)
             exhausted_msg = accumulated_truncation_text or "Iteration budget exhausted before completion."
             _emit(
                 StreamEvent(
@@ -1112,6 +1140,7 @@ async def arun_turn_loop(
                 )
             )
             return TurnResult(
+                metadata=_persistence_metadata(agent),
                 final_response=exhausted_msg,
                 messages=messages,
                 api_calls=api_calls,

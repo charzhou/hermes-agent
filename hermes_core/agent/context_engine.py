@@ -100,15 +100,9 @@ class DefaultContextEngine(ContextCompressor):
                 aux = self.auxiliary_client.with_interrupt_token(interrupt_token)
             else:
                 aux = self.auxiliary_client
-        return DefaultContextEngine(
-            config=self.config,
-            model=self.model,
-            provider=self.provider,
-            context_length=self.context_length,
-            auxiliary_client=aux,
-            redact_secrets=self._redact_secrets,
-            extra_secrets=self._extra_secrets,
-        )
+        clone = super().clone_for_agent()
+        clone.auxiliary_client = aux
+        return clone
 
 
 __all__ = [

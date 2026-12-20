@@ -7,6 +7,7 @@ compatibility for non-string dict keys or custom formatting options.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 try:
@@ -22,9 +23,17 @@ __all__ = [
 ]
 
 
+# orjson silently converts integers outside its 64-bit range to floats.
+_LONG_INTEGER = re.compile(r"[0-9]{19}")
+_LONG_INTEGER_BYTES = re.compile(rb"[0-9]{19}")
+
+
 def fast_loads(data: str | bytes | bytearray | memoryview) -> Any:
     """Decode JSON string/bytes via ``orjson`` (falls back to stdlib ``json.loads``)."""
-    if _orjson is not None:
+    if isinstance(data, memoryview):
+        data = data.tobytes()
+    pattern = _LONG_INTEGER if isinstance(data, str) else _LONG_INTEGER_BYTES
+    if _orjson is not None and not (len(data) >= 19 and pattern.search(data)):
         try:
             return _orjson.loads(data)
         except Exception:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import threading
@@ -24,7 +23,7 @@ from hermes_core.approval.smart import SmartApprovalEvaluator, SmartOutcome
 from hermes_core.approval.write_approval import WriteCheckResult, classify_file_write
 from hermes_core.config import ApprovalConfig
 from hermes_core.events import EventCallback, EventType, StreamEvent
-from hermes_core.runtime.async_utils import aresolve_maybe_awaitable, resolve_maybe_awaitable
+from hermes_core.runtime.async_utils import acall_with_timeout, call_with_timeout
 from hermes_core.runtime.protocols import (
     ApprovalAction,
     ApprovalDecision,
@@ -340,7 +339,7 @@ class ApprovalGate:
             return _deny(f"Approval required ({req.reason}) but no ApprovalHandler is configured.", f"BLOCKED: approval required ({req.reason}), no ApprovalHandler configured (fail-closed).", risk=risk, keys=keys, source="no_handler", analysis=analysis, write_check=write_check)
         self._emit_event(req)
         try:
-            dec = resolve_maybe_awaitable(self._call_handler(h, req), timeout=self._handler_timeout)
+            dec = call_with_timeout(lambda: self._call_handler(h, req), self._handler_timeout)
         except Exception as exc:
             logger.warning("ApprovalHandler raised (%s: %s); failing closed", type(exc).__name__, exc)
             return _deny(f"ApprovalHandler error: {type(exc).__name__}: {exc}", f"BLOCKED: approval handler failed ({type(exc).__name__}: {exc}).", risk=risk, keys=keys, source="error", analysis=analysis, write_check=write_check)
@@ -361,8 +360,7 @@ class ApprovalGate:
             return _deny(f"Approval required ({req.reason}) but no ApprovalHandler is configured.", f"BLOCKED: approval required ({req.reason}), no ApprovalHandler configured (fail-closed).", risk=risk, keys=keys, source="no_handler", analysis=analysis, write_check=write_check)
         self._emit_event(req)
         try:
-            coro = aresolve_maybe_awaitable(self._call_handler(h, req))
-            dec = await asyncio.wait_for(coro, timeout=self._handler_timeout) if self._handler_timeout is not None else await coro
+            dec = await acall_with_timeout(lambda: self._call_handler(h, req), self._handler_timeout)
         except Exception as exc:
             logger.warning("ApprovalHandler raised (%s: %s); failing closed", type(exc).__name__, exc)
             return _deny(f"ApprovalHandler error: {type(exc).__name__}: {exc}", f"BLOCKED: approval handler failed ({type(exc).__name__}: {exc}).", risk=risk, keys=keys, source="error", analysis=analysis, write_check=write_check)

@@ -23,6 +23,7 @@ from hermes_core.persistence.base import (
     SessionStore,
     extract_searchable_text,
     make_snippet,
+    normalize_message_dict,
 )
 from hermes_core.runtime.fast_json import fast_dumps, fast_loads
 
@@ -68,6 +69,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
     tool_call_count INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    message_revision INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, session_id)
 );
 
@@ -183,7 +186,7 @@ INSERT INTO messages (
 
 def _as_message_mapping(message: Mapping[str, Any] | MessageRecord) -> Mapping[str, Any]:
     if isinstance(message, MessageRecord):
-        return message.to_api_message()
+        return normalize_message_dict(message)
     return message
 
 
@@ -276,7 +279,14 @@ class SQLiteSessionStore(SessionStore):
                 self._conn.execute("PRAGMA journal_mode = WAL")
                 self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.executescript(_SCHEMA_TABLES_SQL)
-            self._migrate_schema()
+            # Serialize column discovery, migration and backfill across workers.
+            self._begin()
+            try:
+                self._migrate_schema()
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
             self._conn.executescript(_SCHEMA_INDEXES_SQL)
             try:
                 self._conn.executescript(_SCHEMA_FTS5_SQL)
@@ -290,8 +300,20 @@ class SQLiteSessionStore(SessionStore):
         session_cols = {str(r["name"]) for r in session_info}
         if "tenant_id" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''")
+        if "total_tokens" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0")
+            self._conn.execute("UPDATE sessions SET total_tokens = input_tokens + output_tokens")
+        if "message_revision" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN message_revision INTEGER NOT NULL DEFAULT 0")
         pk_cols = [str(r["name"]) for r in session_info if int(r["pk"]) > 0]
         self._composite_pk = "tenant_id" in pk_cols and "session_id" in pk_cols
+
+        if not self._composite_pk:
+            # SQLite requires an exact unique parent key for the two-column
+            # foreign key on new message tables, even if session_id is unique.
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_tenant_sid ON sessions(tenant_id, session_id)"
+            )
 
         msg_info = self._conn.execute("PRAGMA table_info(messages)").fetchall()
         msg_cols = {str(r["name"]) for r in msg_info}
@@ -336,6 +358,7 @@ class SQLiteSessionStore(SessionStore):
         msg: dict[str, Any] = {
             "role": row["role"],
             "content": _json_loads(row["content_json"], None),
+            "timestamp": float(row["timestamp"]),
         }
         if row["tool_call_id"] is not None:
             msg["tool_call_id"] = row["tool_call_id"]
@@ -375,6 +398,8 @@ class SQLiteSessionStore(SessionStore):
             updated_at=float(row["updated_at"]),
             metadata=_json_loads(row["metadata_json"], {}),
             input_tokens=int(row["input_tokens"]),
+            total_tokens=int(row["total_tokens"]),
+            message_revision=int(row["message_revision"]),
             output_tokens=int(row["output_tokens"]),
             cache_read_tokens=int(row["cache_read_tokens"]),
             cache_write_tokens=int(row["cache_write_tokens"]),
@@ -485,6 +510,66 @@ class SQLiteSessionStore(SessionStore):
             messages = [self._row_to_message(r) for r in msg_rows]
             return self._row_to_session(row, messages)
 
+    def add_usage(self, session_id: str, usage: Mapping[str, int], *, tenant_id: str = "") -> None:
+        """Count one received model response without replacing the transcript."""
+        delta = SessionRecord(session_id=session_id)
+        delta.add_usage(usage)
+        with self._lock:
+            self._ensure_open()
+            updated = self._conn.execute(
+                """
+                UPDATE sessions SET input_tokens=input_tokens+?, output_tokens=output_tokens+?,
+                    total_tokens=total_tokens+?, cache_read_tokens=cache_read_tokens+?,
+                    cache_write_tokens=cache_write_tokens+?, reasoning_tokens=reasoning_tokens+?, updated_at=?
+                WHERE tenant_id=? AND session_id=?
+                """,
+                (
+                    delta.input_tokens,
+                    delta.output_tokens,
+                    delta.total_tokens,
+                    delta.cache_read_tokens,
+                    delta.cache_write_tokens,
+                    delta.reasoning_tokens,
+                    time.time(),
+                    tenant_id,
+                    session_id,
+                ),
+            )
+            if not updated.rowcount:
+                raise KeyError(session_id)
+
+    def update_prompt(
+        self,
+        session_id: str,
+        system_prompt: str,
+        *,
+        system_message: str | None = None,
+        tenant_id: str = "",
+    ) -> None:
+        with self._lock:
+            self._ensure_open()
+            self._begin()
+            try:
+                row = self._conn.execute(
+                    "SELECT metadata_json FROM sessions WHERE tenant_id=? AND session_id=?",
+                    (tenant_id, session_id),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(session_id)
+                metadata = _json_loads(row["metadata_json"], {})
+                if system_message is None:
+                    metadata.pop("_hermes_system_message", None)
+                else:
+                    metadata["_hermes_system_message"] = system_message
+                self._conn.execute(
+                    "UPDATE sessions SET system_prompt=?, metadata_json=?, updated_at=? WHERE tenant_id=? AND session_id=?",
+                    (system_prompt, _json_dumps(metadata), time.time(), tenant_id, session_id),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def save_session(self, record: SessionRecord, *, tenant_id: str | None = None) -> None:
         effective_tenant = record.tenant_id if tenant_id is None else tenant_id
         now = time.time()
@@ -496,14 +581,21 @@ class SQLiteSessionStore(SessionStore):
             self._begin()
             try:
                 self._check_legacy_pk_ownership(record.session_id, effective_tenant)
+                current = self._conn.execute(
+                    "SELECT message_revision FROM sessions WHERE tenant_id=? AND session_id=?",
+                    (effective_tenant, record.session_id),
+                ).fetchone()
+                revision = current["message_revision"] if current else 0
+                if record.message_revision is not None and record.message_revision != revision:
+                    raise RuntimeError("Stale message revision")
                 self._conn.execute(
                     f"""
                     INSERT INTO sessions (
                         tenant_id, session_id, system_prompt, model, parent_session_id, title,
                         created_at, updated_at, metadata_json,
                         input_tokens, output_tokens, cache_read_tokens,
-                        cache_write_tokens, reasoning_tokens, tool_call_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cache_write_tokens, reasoning_tokens, tool_call_count, total_tokens, message_revision
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT({conflict_cols}) DO UPDATE SET
                         system_prompt = excluded.system_prompt,
                         model = excluded.model,
@@ -516,6 +608,8 @@ class SQLiteSessionStore(SessionStore):
                         cache_read_tokens = excluded.cache_read_tokens,
                         cache_write_tokens = excluded.cache_write_tokens,
                         reasoning_tokens = excluded.reasoning_tokens,
+                        total_tokens = excluded.total_tokens,
+                        message_revision = excluded.message_revision,
                         tool_call_count = excluded.tool_call_count
                     """,
                     (
@@ -534,6 +628,8 @@ class SQLiteSessionStore(SessionStore):
                         record.cache_write_tokens,
                         record.reasoning_tokens,
                         tc_count,
+                        record.total_tokens or record.input_tokens + record.output_tokens,
+                        revision + 1,
                     ),
                 )
                 self._conn.execute(
@@ -547,6 +643,7 @@ class SQLiteSessionStore(SessionStore):
                     tenant_id=effective_tenant,
                 )
                 self._conn.execute("COMMIT")
+                record.message_revision = revision + 1
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -584,7 +681,7 @@ class SQLiteSessionStore(SessionStore):
                 self._conn.execute(
                     """
                     UPDATE sessions
-                    SET updated_at = ?, tool_call_count = tool_call_count + ?
+                    SET updated_at = ?, message_revision = message_revision + 1, tool_call_count = tool_call_count + ?
                     WHERE tenant_id = ? AND session_id = ?
                     """,
                     (now, added_tools, tenant_id, session_id),
@@ -600,6 +697,7 @@ class SQLiteSessionStore(SessionStore):
         messages: Sequence[Mapping[str, Any] | MessageRecord],
         *,
         tenant_id: str = "",
+        expected_revision: int | None = None,
     ) -> None:
         msg_mappings = [_as_message_mapping(m) for m in messages]
         now = time.time()
@@ -610,9 +708,13 @@ class SQLiteSessionStore(SessionStore):
             try:
                 self._check_legacy_pk_ownership(session_id, tenant_id)
                 exists = self._conn.execute(
-                    "SELECT 1 FROM sessions WHERE tenant_id = ? AND session_id = ?",
+                    "SELECT message_revision FROM sessions WHERE tenant_id = ? AND session_id = ?",
                     (tenant_id, session_id),
                 ).fetchone()
+                if expected_revision is not None and (
+                    exists is None or exists["message_revision"] != expected_revision
+                ):
+                    raise RuntimeError("Stale message revision")
                 if exists is None:
                     self._conn.execute(
                         "INSERT INTO sessions (tenant_id, session_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -624,7 +726,7 @@ class SQLiteSessionStore(SessionStore):
                 )
                 self._insert_message_rows_batch(session_id, msg_mappings, now, tenant_id=tenant_id)
                 self._conn.execute(
-                    "UPDATE sessions SET updated_at = ?, tool_call_count = ? WHERE tenant_id = ? AND session_id = ?",
+                    "UPDATE sessions SET updated_at = ?, message_revision = message_revision + 1, tool_call_count = ? WHERE tenant_id = ? AND session_id = ?",
                     (now, tc_count, tenant_id, session_id),
                 )
                 self._conn.execute("COMMIT")

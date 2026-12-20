@@ -11,7 +11,9 @@ from __future__ import annotations
 import copy
 import inspect
 import logging
+import math
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 
@@ -159,6 +161,12 @@ class ToolExecutionContext:
 
     # Per-instance file read/write tracking state (replaces legacy module globals)
     file_state: dict[str, Any] = field(default_factory=dict)
+    _file_edit_lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+
+    @property
+    def file_edit_lock(self) -> threading.RLock:
+        """Serialize read/modify/write transactions across related tool contexts."""
+        return self.registry._file_edit_lock if self.registry is not None else self._file_edit_lock
 
     def with_call(
         self,
@@ -205,6 +213,7 @@ class ToolExecutionContext:
             parent_agent=self.parent_agent,
             metadata=self.metadata,
             file_state=self.file_state,
+            _file_edit_lock=self._file_edit_lock,
         )
 
 
@@ -275,6 +284,7 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._file_edit_lock = threading.RLock()
         self._tools: dict[str, ToolEntry] = {}
         self._toolsets: dict[str, ToolsetSpec] = {}
         self._toolset_aliases: dict[str, str] = {}
@@ -297,6 +307,24 @@ class ToolRegistry:
             return name in self._tools
 
     # ---- Registration ----------------------------------------------------
+
+    @contextmanager
+    def registration_transaction(self):
+        """Publish an entire group of registration changes, or none of them."""
+        with self._lock:
+            snapshot = (self._tools.copy(), self._toolsets.copy(), self._toolset_aliases.copy(), self._generation)
+            try:
+                yield
+            except BaseException:
+                self._tools, self._toolsets, self._toolset_aliases, self._generation = snapshot
+                raise
+
+    def unregister_toolset(self, name: str) -> None:
+        """Remove a group definition and its aliases, without removing unrelated tools."""
+        with self._lock:
+            if self._toolsets.pop(name, None) is not None:
+                self._toolset_aliases = {k: v for k, v in self._toolset_aliases.items() if v != name}
+                self._generation += 1
 
     def register(
         self,
@@ -340,6 +368,10 @@ class ToolRegistry:
             )
         if not callable(handler):
             raise ValueError(f"Tool {name!r}: handler must be callable")
+        if execution_timeout is not None and (not math.isfinite(execution_timeout) or execution_timeout <= 0):
+            raise ValueError("execution_timeout must be finite and positive")
+        if max_result_size_chars is not None and not max_result_size_chars >= 1:
+            raise ValueError("max_result_size_chars must be positive")
 
         resolved_async = inspect.iscoroutinefunction(handler) if is_async is None else bool(is_async)
 
@@ -506,6 +538,9 @@ class ToolRegistry:
         """Create an independent copy of this registry for another agent or subagent."""
         cloned = ToolRegistry()
         with self._lock:
+            # Children can edit the same workspace. Keep their registries independent
+            # but synchronize file transactions across this family of agents.
+            cloned._file_edit_lock = self._file_edit_lock
             cloned._tools = {name: entry.clone() for name, entry in self._tools.items()}
             cloned._toolsets = dict(self._toolsets)
             cloned._toolset_aliases = dict(self._toolset_aliases)

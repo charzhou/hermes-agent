@@ -257,6 +257,8 @@ def terminal_tool(
             risk_level=gate_result.risk_level.value,
             pattern_key=gate_result.pattern_key,
         )
+    if ctx.interrupt_token is not None and ctx.interrupt_token.is_set():
+        return tool_error("Terminal execution interrupted.", interrupted=True)
 
     approval_note = (
         preapproval_note(gate_result.pre_approved)
@@ -280,7 +282,8 @@ def terminal_tool(
                     task_id=ctx.task_id,
                     owner_task_id=ctx.task_id,
                     session_key=ctx.session_id,
-                    env_vars=env,
+                    env_vars={**(getattr(backend, "env", None) or {}), **(env or {})},
+                    allow_host_home=bool(getattr(backend, "_allow_host_home", False)),
                     use_pty=use_pty,
                     persist_on_release=persist,
                 )

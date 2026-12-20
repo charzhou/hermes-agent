@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -10,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from hermes_core.events import EventCallback, EventType, StreamEvent
-from hermes_core.runtime.async_utils import aresolve_maybe_awaitable, resolve_maybe_awaitable
+from hermes_core.runtime.async_utils import acall_with_timeout, call_with_timeout
 from hermes_core.runtime.protocols import ClarifyHandler, ClarifyRequest, ClarifyResponse
 
 logger = logging.getLogger(__name__)
@@ -171,7 +170,7 @@ class ClarifyGate:
             return ClarifyResult(False, "unavailable", None, _UNAVAILABLE)
         self._emit(cb, req)
         try:
-            return _norm_resp(resolve_maybe_awaitable(self._call(h, req), timeout=self._handler_timeout))
+            return _norm_resp(call_with_timeout(lambda: self._call(h, req), self._handler_timeout))
         except Exception as exc:
             return ClarifyResult(False, "error", None, f"ClarifyHandler failed ({type(exc).__name__}: {exc}).")
 
@@ -185,8 +184,7 @@ class ClarifyGate:
             return ClarifyResult(False, "unavailable", None, _UNAVAILABLE)
         self._emit(cb, req)
         try:
-            coro = aresolve_maybe_awaitable(self._call(h, req))
-            return _norm_resp(await asyncio.wait_for(coro, timeout=self._handler_timeout) if self._handler_timeout is not None else await coro)
+            return _norm_resp(await acall_with_timeout(lambda: self._call(h, req), self._handler_timeout))
         except Exception as exc:
             return ClarifyResult(False, "error", None, f"ClarifyHandler failed ({type(exc).__name__}: {exc}).")
 

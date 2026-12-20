@@ -14,7 +14,8 @@ import contextvars
 import inspect
 import logging
 import threading
-from collections.abc import Awaitable, Coroutine
+import time
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from typing import Any, TypeVar
 
@@ -67,7 +68,7 @@ def consume_detached_task_result(task: asyncio.Future[Any]) -> None:
     ``Task exception was never retrieved``."""
     try:
         task.exception()
-    except (asyncio.CancelledError, Exception):
+    except asyncio.CancelledError, Exception:
         pass
 
 
@@ -144,3 +145,92 @@ async def aresolve_maybe_awaitable(value: _T | Awaitable[_T]) -> _T:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def _timed_worker(callback: Callable[[], Any]) -> Future[Any]:
+    """Dispatch a bounded wait without joining an uncooperative callback on timeout."""
+    result: Future[Any] = Future()
+
+    def invoke() -> None:
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            value = callback()
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(value)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(invoke,), name="hermes-deadline", daemon=True).start()
+    return result
+
+
+def _discard_late_value(result: Future[Any] | asyncio.Future[Any]) -> None:
+    try:
+        _close_if_coroutine(result.result())
+    except BaseException:
+        # The waiter already timed out or was cancelled.
+        pass
+
+
+def call_with_timeout(callback: Callable[[], Any], timeout: float | None) -> Any:
+    """Bound invocation and resolution together, including blocking synchronous work."""
+    if timeout is None:
+        return resolve_maybe_awaitable(callback())
+    if not timeout > 0:
+        raise TimeoutError("Callback deadline expired")
+    deadline = time.monotonic() + timeout
+
+    def invoke() -> Any:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Callback deadline expired")
+        raw = callback()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _close_if_coroutine(raw)
+            raise TimeoutError("Callback deadline expired")
+        return resolve_maybe_awaitable(raw, timeout=remaining)
+
+    future = _timed_worker(invoke)
+    try:
+        value = future.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        future.cancel()
+        raise TimeoutError(f"Callback timed out after {timeout:g}s") from None
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"Callback timed out after {timeout:g}s")
+    return value
+
+
+async def acall_with_timeout(callback: Callable[[], Any], timeout: float | None, *, native_async: bool = False) -> Any:
+    """Offload sync work and resolve any resulting coroutine on the caller's event loop."""
+    if timeout is not None and not timeout > 0:
+        raise TimeoutError("Callback deadline expired")
+    async with asyncio.timeout(timeout) as scope:
+        if native_async:
+            raw = callback()
+        else:
+            # Untimed calls share the event loop's bounded default executor. A timed
+            # call must not block loop shutdown if a host callback never returns.
+            pending = _timed_worker(callback) if timeout is not None else None
+            worker = (
+                asyncio.wrap_future(pending)
+                if pending is not None
+                else asyncio.create_task(asyncio.to_thread(callback))
+            )
+            try:
+                raw = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                if pending is not None:
+                    # Late coroutine cleanup must also work after the loop is closed.
+                    pending.cancel()
+                    pending.add_done_callback(_discard_late_value)
+                    worker.add_done_callback(consume_detached_task_result)
+                else:
+                    worker.add_done_callback(_discard_late_value)
+                raise
+        value = await aresolve_maybe_awaitable(raw)
+        # Do not accept a late result if a callback ignored cancellation or blocked the loop.
+        if scope.expired() or (scope.when() is not None and asyncio.get_running_loop().time() >= scope.when()):
+            raise TimeoutError("Callback deadline expired")
+        return value

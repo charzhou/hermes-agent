@@ -48,10 +48,13 @@ class MCPClientManager:
         self._lock = threading.RLock()
         self._configs: dict[str, MCPServerConfig] = {}
         self._clients: dict[str, MCPServerClient] = {}
+        self._connecting: dict[str, asyncio.Task[list[MCPToolInfo]]] = {}
+        self._registered_entries: dict[str, dict[str, Any]] = {}
         self._registered_by_server: dict[str, list[str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
         self._owns_loop: bool = False
+        self._retired: list[concurrent.futures.Future[None]] = []
         self._client_loops: dict[str, asyncio.AbstractEventLoop] = {}
 
         for cfg in servers:
@@ -64,21 +67,54 @@ class MCPClientManager:
     def bind_registry(self, registry: ToolRegistry) -> None:
         """Bind (or rebind) the target ``ToolRegistry`` for MCP tool registration."""
         with self._lock:
+            if self._registered_by_server and registry is not self._registry:
+                raise RuntimeError("Disconnect MCP servers before rebinding the registry")
             self._registry = registry
 
+    def _retire_locked(self, name: str) -> concurrent.futures.Future[None] | None:
+        self._deregister_server_tools_locked(name)
+        client = self._clients.pop(name, None)
+        owner = self._client_loops.pop(name, None)
+        pending = self._connecting.pop(name, None)
+        self._configs.pop(name, None)
+        if client is None or owner is None:
+            return None
+        if not owner.is_running():
+            logger.warning("MCP loop closed before server %s could be retired", name)
+            return None
+        future = asyncio.run_coroutine_threadsafe(self._close_client(client, owner, pending), owner)
+        self._retired = [item for item in self._retired if not item.done()]
+        future.add_done_callback(self._log_retirement)
+        self._retired.append(future)
+        return future
+
+    @staticmethod
+    def _log_retirement(future: concurrent.futures.Future[None]) -> None:
+        if not future.cancelled() and (error := future.exception()) is not None:
+            logger.warning("MCP retirement failed: %s", error)
+
     def add_server(self, config: MCPServerConfig) -> None:
-        """Register an ``MCPServerConfig`` with this manager (does not connect yet)."""
+        """Replace changed configurations with a fresh, disconnected client."""
         with self._lock:
+            if self._configs.get(config.name) == config:
+                return
+            new_client = self._client_factory(config)
+            if config.name in self._clients:
+                self._retire_locked(config.name)
             self._configs[config.name] = config
-            if config.name not in self._clients:
-                self._clients[config.name] = self._client_factory(config)
+            self._clients[config.name] = new_client
 
     def remove_server(self, name: str) -> None:
-        """Unregister server tools and remove its config from this manager."""
+        """Remove immediately and queue transport closure on the owning loop."""
         with self._lock:
-            self._deregister_server_tools_locked(name)
-            self._configs.pop(name, None)
-            self._clients.pop(name, None)
+            self._retire_locked(name)
+
+    async def aremove_server(self, name: str) -> None:
+        """Remove and wait for transport cleanup before returning."""
+        with self._lock:
+            future = self._retire_locked(name)
+        if future is not None:
+            await asyncio.wrap_future(future)
 
     def list_servers(self) -> list[str]:
         with self._lock:
@@ -107,14 +143,14 @@ class MCPClientManager:
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
-            if self._loop is not None and not self._loop.is_closed():
+            if self._loop is not None and self._loop.is_running():
                 return self._loop
             loop = asyncio.new_event_loop()
             ready = threading.Event()
 
             def _runner() -> None:
                 asyncio.set_event_loop(loop)
-                ready.set()
+                loop.call_soon(ready.set)
                 loop.run_forever()
 
             thread = threading.Thread(
@@ -131,10 +167,21 @@ class MCPClientManager:
 
     def _run_on_loop(self, coro: Any, *, timeout: Optional[float] = None) -> Any:
         loop = self._ensure_loop()
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is loop:
+            coro.close()
+            raise RuntimeError("Use the async MCP lifecycle API from the owner event loop")
         fut: concurrent.futures.Future[Any] = asyncio.run_coroutine_threadsafe(
             coro, loop
         )
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except TimeoutError:
+            fut.cancel()
+            raise
 
     def _stop_loop(self) -> None:
         with self._lock:
@@ -189,7 +236,9 @@ class MCPClientManager:
             except RuntimeError:
                 running = None
 
-            if owner_loop is not None and not owner_loop.is_closed():
+            if owner_loop is not None and not owner_loop.is_running():
+                return tool_error("MCP owner loop is not running.")
+            if owner_loop is not None:
                 if running is owner_loop:
                     # Caller is already on the MCP session's owning event loop.
                     return client.call_tool(
@@ -207,7 +256,7 @@ class MCPClientManager:
                 # asyncio.run() or wrap_future into a foreign loop!
                 return cfut.result(timeout=call_timeout + 5.0)
 
-            return client.call_tool(info.original_name, args, timeout=call_timeout)
+            return tool_error("MCP server has no active owner loop.")
 
         def _handler(args: dict[str, Any], ctx: Optional[ToolExecutionContext] = None) -> Any:
             return _call_on_owner_loop(args, ctx, prefer_async=False)
@@ -226,46 +275,64 @@ class MCPClientManager:
         client: MCPServerClient,
         tools: Sequence[MCPToolInfo],
     ) -> list[str]:
-        self._deregister_server_tools_locked(client.name)
         if self._registry is None:
             return []
 
-        toolset_name = f"mcp-{client.name}"
-        registered: list[str] = []
-        for info in tools:
-            schema = {
-                "name": info.registered_name,
-                "description": info.description,
-                "parameters": info.input_schema,
-            }
-            self._registry.register(
-                name=info.registered_name,
-                toolset=toolset_name,
-                schema=schema,
-                handler=self._make_tool_handler(client, info),
-                check_fn=lambda _ctx=None, _c=client: _c.is_connected,
-                is_async=False,
-                description=info.description,
-                is_builtin=False,
-            )
-            registered.append(info.registered_name)
+        with self._registry.registration_transaction():
+            group = f"mcp-{client.name}"
+            alias = self._registry.get_toolset_aliases().get(client.name)
+            if alias is not None and (alias != group or client.name not in self._registered_by_server):
+                raise ValueError(f"MCP toolset alias conflict: {client.name!r}")
+            if self._registry.get_custom_toolset(group) is not None and client.name not in self._registered_by_server:
+                raise ValueError(f"MCP toolset conflict: {group!r}")
+            for name, entry in self._registered_entries.get(client.name, {}).items():
+                if self._registry.get(name) is entry:
+                    self._registry.unregister(name)
+            if len({t.registered_name for t in tools}) != len(tools):
+                raise ValueError(f"Duplicate MCP tool names for {client.name!r}")
+            for info in tools:
+                if info.registered_name in self._registry:
+                    raise ValueError(f"MCP tool name conflict: {info.registered_name!r}")
+            toolset_name = f"mcp-{client.name}"
+            registered: list[str] = []
+            for info in tools:
+                schema = {
+                    "name": info.registered_name,
+                    "description": info.description,
+                    "parameters": info.input_schema,
+                }
+                self._registry.register(
+                    name=info.registered_name,
+                    toolset=toolset_name,
+                    schema=schema,
+                    handler=self._make_tool_handler(client, info),
+                    check_fn=lambda _ctx=None, _c=client: _c.is_connected,
+                    is_async=False,
+                    description=info.description,
+                    is_builtin=False,
+                )
+                registered.append(info.registered_name)
 
-        self._registry.register_toolset(
-            toolset_name,
-            tools=registered,
-            description=f"MCP tools from server '{client.name}'",
-        )
-        if client.name != toolset_name:
-            self._registry.register_toolset_alias(client.name, toolset_name)
+            self._registry.register_toolset(
+                toolset_name,
+                tools=registered,
+                description=f"MCP tools from server '{client.name}'",
+            )
+            if client.name != toolset_name:
+                self._registry.register_toolset_alias(client.name, toolset_name)
+            self._registered_entries[client.name] = {n: self._registry.get(n) for n in registered}
         self._registered_by_server[client.name] = registered
         return registered
 
     def _deregister_server_tools_locked(self, server_name: str) -> None:
-        names = self._registered_by_server.pop(server_name, [])
-        if self._registry is None:
+        names = self._registered_by_server.pop(server_name, None)
+        if self._registry is None or names is None:
             return
-        for name in names:
-            self._registry.unregister(name)
+        with self._registry.registration_transaction():
+            for name, entry in self._registered_entries.pop(server_name, {}).items():
+                if self._registry.get(name) is entry:
+                    self._registry.unregister(name)
+            self._registry.unregister_toolset(f"mcp-{server_name}")
 
     # ------------------------------------------------------------------
     # Async lifecycle API
@@ -273,19 +340,40 @@ class MCPClientManager:
 
     async def aconnect_server(self, name: str) -> list[MCPToolInfo]:
         """Connect one configured server asynchronously and register its tools."""
+        loop = asyncio.get_running_loop()
         with self._lock:
             client = self._clients.get(name)
             if client is None:
                 raise KeyError(f"Unknown MCP server: '{name}'")
-        running_loop = asyncio.get_running_loop()
-        tools = await client.connect()
-        with self._lock:
-            self._client_loops[name] = running_loop
+            old_owner = self._client_loops.get(name)
+            if old_owner is not None and old_owner is not loop:
+                raise RuntimeError(f"MCP server {name!r} is already bound to another loop")
+            if name in self._connecting:
+                raise RuntimeError(f"MCP server {name!r} is already connecting")
+            task = loop.create_task(client.connect())
+            self._connecting[name] = task
+            self._client_loops[name] = loop
             if self._loop is None:
-                self._loop = running_loop
+                self._loop = loop
                 self._owns_loop = False
-            self._register_server_tools_locked(client, tools)
-        return tools
+        try:
+            tools = await task
+            with self._lock:
+                if self._connecting.get(name) is not task:
+                    raise RuntimeError(f"MCP server {name!r} disconnected during setup")
+                self._register_server_tools_locked(client, tools)
+                del self._connecting[name]
+            return tools
+        except BaseException:
+            with self._lock:
+                current = self._connecting.get(name) is task
+                if current:
+                    del self._connecting[name]
+                    if old_owner is None:
+                        self._client_loops.pop(name, None)
+            if current and old_owner is None:
+                await client.close()
+            raise
 
     async def aconnect_all(
         self, *, raise_on_error: bool = False
@@ -304,29 +392,50 @@ class MCPClientManager:
                 discovered[name] = []
         return discovered
 
+    @staticmethod
+    async def _close_client(
+        client: MCPServerClient,
+        owner: asyncio.AbstractEventLoop | None,
+        pending: asyncio.Task[Any] | None,
+    ) -> None:
+        if owner is None or owner is asyncio.get_running_loop():
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await client.close()
+        elif owner.is_running():
+            cleanup = MCPClientManager._close_client(client, owner, pending)
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(cleanup, owner))
+        else:
+            logger.warning("MCP server %s outlived its owner loop", client.name)
+
     async def adisconnect_server(self, name: str) -> None:
-        """Disconnect one server and deregister its tools from ``self.registry``."""
         with self._lock:
             client = self._clients.get(name)
             self._deregister_server_tools_locked(name)
-            self._client_loops.pop(name, None)
+            owner = self._client_loops.pop(name, None)
+            pending = self._connecting.pop(name, None)
         if client is not None:
-            await client.close()
+            await self._close_client(client, owner, pending)
 
     async def aclose_all(self) -> None:
-        """Disconnect all servers and deregister all MCP tools."""
+        """Drain all active and retired clients before releasing the event loop."""
         with self._lock:
-            clients = list(self._clients.items())
+            clients = [(c, self._client_loops.get(n), self._connecting.get(n)) for n, c in self._clients.items()]
+            self._connecting.clear()
+            retired, self._retired = self._retired, []
             for name in list(self._registered_by_server):
                 self._deregister_server_tools_locked(name)
             self._client_loops.clear()
             if not self._owns_loop:
                 self._loop = None
-        for _, client in clients:
-            try:
-                await client.close()
-            except Exception as exc:
-                logger.debug("Error closing MCP client '%s': %s", client.name, exc)
+        work = [self._close_client(*item) for item in clients]
+        results = await asyncio.gather(*work, *(asyncio.wrap_future(f) for f in retired), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.warning("MCP cleanup failed: %s", result)
+        if self._owns_loop and self._loop is not asyncio.get_running_loop():
+            self._stop_loop()
 
     async def acall_tool(
         self,
@@ -338,11 +447,17 @@ class MCPClientManager:
     ) -> str:
         with self._lock:
             client = self._clients.get(server_name)
+            owner = self._client_loops.get(server_name)
         if client is None:
             raise KeyError(f"Unknown MCP server: '{server_name}'")
-        return await client.call_tool(
-            original_tool_name, arguments, timeout=timeout
-        )
+        if owner is not None and owner is not asyncio.get_running_loop():
+            if not owner.is_running():
+                raise RuntimeError("The MCP owner loop is closed")
+            fut = asyncio.run_coroutine_threadsafe(
+                client.call_tool(original_tool_name, arguments, timeout=timeout), owner
+            )
+            return await asyncio.wrap_future(fut)
+        return await client.call_tool(original_tool_name, arguments, timeout=timeout)
 
     # ------------------------------------------------------------------
     # Sync lifecycle API (uses lazy private event loop)
@@ -377,7 +492,7 @@ class MCPClientManager:
     def disconnect_server(self, name: str) -> None:
         """Synchronously disconnect one server and deregister its tools."""
         with self._lock:
-            has_loop = self._loop is not None and not self._loop.is_closed()
+            has_loop = self._loop is not None and self._loop.is_running()
         if has_loop:
             self._run_on_loop(self.adisconnect_server(name), timeout=15.0)
         else:
@@ -390,19 +505,23 @@ class MCPClientManager:
     def close_all(self) -> None:
         """Synchronously disconnect all servers, deregister tools, and stop the loop thread."""
         with self._lock:
-            has_loop = self._loop is not None and not self._loop.is_closed()
+            has_loop = self._loop is not None and self._loop.is_running()
         if has_loop:
             try:
-                self._run_on_loop(self.aclose_all(), timeout=15.0)
-            except Exception as exc:
-                logger.debug("Error closing MCP clients on private loop: %s", exc)
-            finally:
-                self._stop_loop()
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is not None and (current is self._loop or current in self._client_loops.values()):
+                raise RuntimeError("Call await aclose_all() from the MCP owner loop")
+            self._run_on_loop(self.aclose_all(), timeout=15.0)
+            self._stop_loop()
         else:
             with self._lock:
                 for name in list(self._registered_by_server):
                     self._deregister_server_tools_locked(name)
                 for client in self._clients.values():
+                    if not hasattr(client, "state"):
+                        continue
                     client.state.status = MCPServerStatus.DISCONNECTED
 
     # ------------------------------------------------------------------

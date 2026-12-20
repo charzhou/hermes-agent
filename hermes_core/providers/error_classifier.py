@@ -45,6 +45,7 @@ class FailoverReason(str, enum.Enum):
     model_not_found = "model_not_found"
     content_policy_blocked = "content_policy_blocked"
     incomplete_response = "incomplete_response"
+    cancelled = "cancelled"
     format_error = "format_error"
     role_alternation = "role_alternation"
     invalid_encrypted_content = "invalid_encrypted_content"
@@ -302,6 +303,10 @@ def classify_api_error(
         return _verdict(FailoverReason.incomplete_response, retryable=True, should_fallback=True)
     if isinstance(error, RedirectRefusedError):
         return _verdict(FailoverReason.auth, should_fallback=True)
+    if body.get("status") in ("cancelled", "canceled") or code in ("cancelled", "canceled"):
+        return _verdict(FailoverReason.cancelled)
+    if code == "invalid_prompt" or code.startswith("invalid_image"):
+        return _verdict(FailoverReason.format_error)
 
     chain_names = {type(exc).__name__ for exc in _iter_cause_chain(error)}
     if any(p in msg_lower for p in _SSL_PATTERNS) or "SSLCertVerificationError" in chain_names:
@@ -332,7 +337,8 @@ def classify_api_error(
         (_OVERFLOW_PATTERNS, FailoverReason.context_overflow, {"retryable": True, "should_compress": True}),
         (_THINKING_SIG_PATTERNS, FailoverReason.thinking_signature, {"retryable": True}),
         (_ROLE_ALT_PATTERNS, FailoverReason.role_alternation, {"retryable": True}),
-        (_ENCRYPTED_PATTERNS, FailoverReason.invalid_encrypted_content, {"retryable": True}),
+        # The Responses adapter owns the single sanitized replay attempt.
+        (_ENCRYPTED_PATTERNS, FailoverReason.invalid_encrypted_content, {}),
         (_POLICY_PATTERNS, FailoverReason.content_policy_blocked, {}),
         (_SCHEMA_PATTERNS, FailoverReason.grammar_schema_error, {}),
         (_REASONING_CFG_PATTERNS, FailoverReason.reasoning_configuration, {}),

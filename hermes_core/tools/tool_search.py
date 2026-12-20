@@ -52,7 +52,10 @@ _SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
 SourceKind = Literal["mcp", "custom", "core", "other"]
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f]+"
+)
 _thread_local = threading.local()
 
 
@@ -94,6 +97,8 @@ def _fallback_stem(token: str) -> str:
 @functools.lru_cache(maxsize=16384)
 def _stem(token: str) -> str:
     """Pure, thread-safe Snowball English stemming for one lowercased token."""
+    if not token.isascii():
+        return token
     if _NATIVE is not None:
         return str(_NATIVE.stem_word_fast(token))
     stemmer = _get_thread_stemmer()
@@ -102,10 +107,27 @@ def _stem(token: str) -> str:
     return _fallback_stem(token)
 
 
+def _words_python(text: str) -> list[str]:
+    """Index Han characters and adjacent pairs without crossing punctuation or script boundaries."""
+    split = _CAMEL.sub(" ", text)
+    if text.isascii():
+        return _TOKEN_RE.findall(split.lower())
+    words: list[str] = []
+    for token in _TOKEN_RE.findall(split):
+        if token.isascii():
+            words.append(token.lower())
+        else:
+            for i, char in enumerate(token):
+                if i:
+                    words.append(token[i - 1 : i + 1])
+                words.append(char)
+    return words
+
+
 def _words(text: str) -> list[str]:
     if _NATIVE is not None:
         return list(_NATIVE.split_words_fast(text))
-    return _TOKEN_RE.findall(_CAMEL.sub(" ", text).lower())
+    return _words_python(text)
 
 
 def _tokenize(text: str) -> list[str]:

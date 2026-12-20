@@ -423,6 +423,7 @@ class SubagentTaskOutcome:
     schema_errors: list[str] | None = None
     handed_off_processes: list[str] | None = None
     usage: dict[str, int] | None = None
+    correction_status: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -444,6 +445,8 @@ class SubagentTaskOutcome:
             payload["parsed_output"] = self.parsed_output
         if self.schema_errors:
             payload["schema_errors"] = list(self.schema_errors)
+        if self.correction_status:
+            payload["correction_status"] = self.correction_status
         if self.handed_off_processes:
             payload["handed_off_processes"] = list(self.handed_off_processes)
         if self.usage:
@@ -707,11 +710,9 @@ class DelegationRunner:
                 child_terminal_backend = base_backend
                 owns_child_terminal = False
 
-        # Clone context engine bound to child_token so child timeout aborts compression calls.
-        try:
-            child_context_engine = parent.context_engine.clone_for_agent(interrupt_token=child_token)
-        except TypeError:
-            child_context_engine = parent.context_engine.clone_for_agent()
+        # AIAgent binds the compressor to the child's own auxiliary client. A
+        # second interrupt-bound client here would have no lifecycle owner.
+        child_context_engine = parent.context_engine.clone_for_agent()
 
         # Reuse parent's LLMClient if provider config matches (critical for mock/injected clients)
         inherited_client = (
@@ -789,11 +790,18 @@ class DelegationRunner:
             parsed_output: Any = None
             schema_valid: bool | None = None
             schema_errors: list[str] | None = None
+            correction_status: str | None = None
+            correction_error: str | None = None
 
             if output_schema is not None and turn.completed and not timed_out_flag.is_set():
                 parsed_output, errs = validate_output(raw_summary, output_schema)
                 if not errs:
                     schema_valid = True
+                elif child_budget.exhausted:
+                    schema_valid = False
+                    schema_errors = errs
+                    correction_status = "budget_exhausted"
+                    correction_error = "Output correction skipped: shared or child iteration budget exhausted."
                 else:
                     # 1 bounded correction retry in the same child conversation
                     retry_prompt = (
@@ -810,20 +818,28 @@ class DelegationRunner:
                     for k, v in (retry_turn.usage or {}).items():
                         usage_totals[k] = usage_totals.get(k, 0) + int(v or 0)
                     retry_text = retry_turn.final_response or ""
-                    if retry_text:
+                    if not retry_turn.completed or retry_turn.failed or retry_turn.interrupted:
+                        schema_valid = False
+                        schema_errors = errs
+                        correction_status = retry_turn.failure_reason or "failed"
+                        correction_error = f"Output correction failed: {retry_turn.error or correction_status}"
+                    elif retry_text:
                         parsed_retry, retry_errs = validate_output(retry_text, output_schema)
                         if not retry_errs:
                             raw_summary = retry_text
                             parsed_output = parsed_retry
                             schema_valid = True
+                            correction_status = "corrected"
                         else:
                             # Preserve raw text on miss (prefer retry text if non-empty, else initial)
                             raw_summary = retry_text or raw_summary
                             schema_valid = False
                             schema_errors = retry_errs
+                            correction_status = "invalid"
                     else:
                         schema_valid = False
                         schema_errors = errs
+                        correction_status = "invalid"
 
             # Hand off any child-marked persist_on_release processes to parent before cleanup
             handed_off = self._handoff_child_processes(
@@ -839,9 +855,9 @@ class DelegationRunner:
             elif turn.interrupted or child_token.is_set():
                 status = "interrupted"
                 err_msg = turn.error or child_token.reason or "Subagent interrupted"
-            elif turn.failed:
+            elif turn.failed or not turn.completed or correction_error:
                 status = "failed"
-                err_msg = turn.error or "Subagent turn failed"
+                err_msg = correction_error or turn.error or "Subagent turn failed"
             else:
                 status = "completed"
                 err_msg = None
@@ -860,6 +876,7 @@ class DelegationRunner:
                 parsed_output=parsed_output,
                 schema_valid=schema_valid,
                 schema_errors=schema_errors,
+                correction_status=correction_status,
                 handed_off_processes=handed_off or None,
                 usage=usage_totals or None,
             )

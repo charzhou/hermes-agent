@@ -126,6 +126,20 @@ class SessionRecord:
     reasoning_tokens: int = 0
     tool_call_count: int = 0
     tenant_id: str = ""
+    total_tokens: int = 0
+    message_revision: int | None = None
+
+    def add_usage(self, usage: Mapping[str, int]) -> None:
+        # Legacy records may only have component counts.
+        before = self.total_tokens or self.input_tokens + self.output_tokens
+        inputs = int(usage.get("prompt_tokens") or 0)
+        outputs = int(usage.get("completion_tokens") or 0)
+        self.total_tokens = before + int(usage.get("total_tokens") or inputs + outputs)
+        self.input_tokens += inputs
+        self.output_tokens += outputs
+        self.cache_read_tokens += int(usage.get("cached_tokens") or 0)
+        self.cache_write_tokens += int(usage.get("cache_creation_tokens") or 0)
+        self.reasoning_tokens += int(usage.get("reasoning_tokens") or 0)
 
 
 @dataclass(frozen=True)
@@ -165,6 +179,26 @@ class SessionStore(ABC):
     @abstractmethod
     def save_session(self, record: SessionRecord) -> None:
         """Insert or update a session record and its messages atomically."""
+
+    def add_usage(self, session_id: str, usage: Mapping[str, int]) -> None:
+        """Legacy adapter. Multi-writer stores should implement an atomic increment."""
+        rec = self.get_session(session_id)
+        if rec is None:
+            raise KeyError(session_id)
+        rec.add_usage(usage)
+        self.save_session(rec)
+
+    def update_prompt(self, session_id: str, system_prompt: str, *, system_message: str | None = None) -> None:
+        """Legacy adapter. Native stores update the prompt without rewriting messages."""
+        rec = self.get_session(session_id)
+        if rec is None:
+            raise KeyError(session_id)
+        rec.system_prompt = system_prompt
+        if system_message is None:
+            rec.metadata.pop("_hermes_system_message", None)
+        else:
+            rec.metadata["_hermes_system_message"] = system_message
+        self.save_session(rec)
 
     @abstractmethod
     def append_message(self, session_id: str, message: Mapping[str, Any] | MessageRecord) -> None:
@@ -347,6 +381,9 @@ class SkillDocument:
     files: dict[str, str] = field(default_factory=dict)
     source_path: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # A shallow snapshot shares the immutable strings. Body-only edits must
+    # not overwrite or recreate attachments changed since loading the skill.
+    _loaded_files: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.tags, tuple):

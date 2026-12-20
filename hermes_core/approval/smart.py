@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -10,7 +9,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from hermes_core.runtime.async_utils import aresolve_maybe_awaitable, resolve_maybe_awaitable
+from hermes_core.runtime.async_utils import acall_with_timeout, call_with_timeout
 
 logger = logging.getLogger(__name__)
 _SYSTEM_PROMPT = (
@@ -141,7 +140,7 @@ class SmartApprovalEvaluator:
         t0 = time.monotonic()
         msgs = build_smart_approval_messages(target, description, action=action, operator_policy=self._operator_policy)
         try:
-            return _parse_verdict(resolve_maybe_awaitable(self._invoke(msgs), timeout=self._timeout), time.monotonic() - t0)
+            return _parse_verdict(call_with_timeout(lambda: self._invoke(msgs), self._timeout), time.monotonic() - t0)
         except Exception as exc:
             return SmartVerdict(SmartOutcome.ESCALATE, reason=f"Smart approval call failed: {type(exc).__name__}: {exc}", latency_seconds=time.monotonic() - t0, error=str(exc))
 
@@ -149,8 +148,7 @@ class SmartApprovalEvaluator:
         t0 = time.monotonic()
         msgs = build_smart_approval_messages(target, description, action=action, operator_policy=self._operator_policy)
         try:
-            coro = aresolve_maybe_awaitable(self._invoke(msgs))
-            raw = await asyncio.wait_for(coro, timeout=self._timeout) if self._timeout is not None else await coro
+            raw = await acall_with_timeout(lambda: self._invoke(msgs), self._timeout)
             return _parse_verdict(raw, time.monotonic() - t0)
         except Exception as exc:
             return SmartVerdict(SmartOutcome.ESCALATE, reason=f"Smart approval call failed: {type(exc).__name__}: {exc}", latency_seconds=time.monotonic() - t0, error=str(exc))

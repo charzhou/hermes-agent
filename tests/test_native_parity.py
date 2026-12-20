@@ -165,9 +165,12 @@ class TestRustPythonParity:
             "HTTPSConnectionPool_v2",
             "exporting financial reimbursements and approvals",
             "creating updating deleting calendars",
+            "查询报销单据",
+            "Jira查工单、审批流程HTTPServer2",
+            "收入🌐支出，𠀀𠀁",
         ]
         for p in phrases:
-            py_words = ts._TOKEN_RE.findall(ts._CAMEL.sub(" ", p).lower())
+            py_words = ts._words_python(p)
             assert NATIVE.split_words_fast(p) == py_words
             stemmer = ts._get_thread_stemmer()
             if stemmer:
@@ -198,7 +201,15 @@ class TestRustPythonParity:
             "你好世界测试企业办公文档检索",
             "Mixed 中英文 with emoji 🚀🎉 and numbers 2026!",
             "日本語カタカナひらがな한국어",
+            "ㄅㄆㄇㄈ" * 100,
         ]
+        # Compare both sides of every dense range. A single 3-byte character
+        # would round up to one token in either path, so repeat each one.
+        for first, last in (
+            (0x1100, 0x11FF), (0x2E80, 0x9FFF), (0xA960, 0xA97F),
+            (0xAC00, 0xD7AF), (0xF900, 0xFAFF), (0xFF00, 0xFFEF),
+        ):
+            samples.extend(chr(cp) * 4 for cp in (first - 1, first, last, last + 1))
         for s in samples:
             stripped = meta._CJK_DENSE_RE.sub("", s)
             py_est = (
@@ -213,6 +224,36 @@ class TestRustPythonParity:
             )
             assert meta.estimate_tokens_rough(s) == py_est
             assert NATIVE.estimate_tokens_rough_fast(s) == py_est
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_han_tool_search_matches_substrings_and_mixed_names(monkeypatch, batch):
+    registry = ToolRegistry()
+    for name, description in (
+        ("office_refund", "查询报销单据"),
+        ("office_invoice", "查询发票状态"),
+    ):
+        registry.register(name, "finance", {"name": name, "description": description}, lambda: "")
+    if batch:
+        for i in range(8):
+            name = f"calendar_{i}"
+            registry.register(name, "calendar", {"name": name, "description": "查询会议日程"}, lambda: "")
+    definitions = registry.get_definitions()
+
+    def results():
+        catalog = ts.build_catalog(definitions, registry=registry)
+        for query in ("查询报销单据", "报销", "office 报销", "office_refund"):
+            response = json.loads(ts.dispatch_tool_search({"query": query}, current_tool_defs=definitions, registry=registry))
+            result = response["results"][0]
+            assert result["outcome"] == "found"
+            assert result["matches"][0] == "office_refund"
+        assert not ts.resolve_search(catalog, "天气", 1).hits
+        assert ts._words("甲乙，丙ABC单") == ["甲", "甲乙", "乙", "丙", "abc", "单"]
+        return [(item.fields, item.term_freqs, item.doc_len) for item in catalog]
+
+    active = results()
+    monkeypatch.setattr(ts, "_NATIVE", None)
+    assert results() == active
 
 
 class _AsyncNativeMockLLM(LLMClient):

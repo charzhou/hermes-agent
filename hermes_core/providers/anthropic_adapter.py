@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 from hermes_core.providers.base import (
     EmptyStreamError,
+    InvalidProviderResponseError,
     LLMClient,
     LLMResponse,
     ProviderStreamError,
@@ -37,15 +38,19 @@ from hermes_core.providers.base import (
     UsageInfo,
     base_url_hostname,
     build_httpx_client,
+    coerce_tool_name,
+    complete_tool_arguments,
     normalize_finish_reason,
     normalize_reasoning_config,
     repair_tool_call_arguments_with_flag,
     resolve_callbacks,
+    restore_tool_names,
     safe_invoke,
     sanitize_structure_surrogates,
     sanitize_surrogates,
     strip_nullable_unions,
     tool_history_for_request,
+    tool_name_aliases,
 )
 from hermes_core.providers.metadata import get_model_max_output_tokens
 from hermes_core.runtime.timeouts import resolve_stream_stale_timeout
@@ -150,7 +155,8 @@ def _canonical_claude_model_name(model: str) -> str:
 
 
 def _claude_major_minor(model: str) -> tuple[int, int] | None:
-    m = _VERSION_RE.search(_canonical_claude_model_name(model))
+    name = re.sub(r"-\d{8}(?=$|[-:])", "", _canonical_claude_model_name(model))
+    m = _VERSION_RE.search(name)
     return (int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 0) if m else None
 
 
@@ -588,7 +594,7 @@ def _build_assistant_blocks(
         fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
         entry = {
             "id": str(tc.get("id") or ""),
-            "name": str(fn.get("name") or tc.get("name") or ""),
+            "name": coerce_tool_name(fn.get("name") or tc.get("name"), fallback=""),
             "input": _parse_tool_input(fn.get("arguments") if "arguments" in fn else tc.get("arguments")),
         }
         canonical_list.append(entry)
@@ -799,7 +805,7 @@ def convert_tools_to_anthropic(tools: list[dict[str, Any]] | None) -> list[dict[
         if not isinstance(schema, dict) or schema.get("type") != "object":
             schema = {"type": "object", "properties": {}}
         entry: dict[str, Any] = {
-            "name": name,
+            "name": coerce_tool_name(name),
             "description": sanitize_surrogates(str(src.get("description") or "")),
             "input_schema": sanitize_structure_surrogates(schema),
         }
@@ -926,6 +932,8 @@ def _assemble_anthropic_llm_response(
     replay_blocks: list[dict[str, Any]], stop_reason: Any, usage: UsageInfo,
     model: str, response_id: Any, raw_response: Any = None,
 ) -> LLMResponse:
+    if tool_calls and normalize_finish_reason(stop_reason, has_tool_calls=True) not in ("tool_calls", "stop"):
+        raise InvalidProviderResponseError(f"Anthropic tool turn ended with {stop_reason}")
     provider_data: dict[str, Any] = {}
     if replay_blocks:
         provider_data["anthropic_content_blocks"] = replay_blocks
@@ -971,12 +979,9 @@ def normalize_anthropic_response(response: Any, *, model: str = "", route_key: s
             replay_blocks.append(entry)
         elif btype == "tool_use":
             tid, name, raw_input = str(_field(blk, "id") or ""), str(_field(blk, "name") or ""), _field(blk, "input")
-            if isinstance(raw_input, dict):
-                args_str, input_dict, repaired_flag = json.dumps(raw_input, ensure_ascii=False), raw_input, False
-            else:
-                args_str, repaired_flag = repair_tool_call_arguments_with_flag(str(raw_input or "{}"), name)
-                input_dict = _parse_tool_input(args_str)
-            tool_calls.append(ToolCall(id=tid, name=name, arguments=args_str, args_repaired=repaired_flag))
+            input_dict = complete_tool_arguments(raw_input, name)
+            args_str = json.dumps(input_dict, ensure_ascii=False)
+            tool_calls.append(ToolCall(id=tid, name=name, arguments=args_str))
             replay_blocks.append({"type": "tool_use", "id": tid, "name": name, "input": input_dict})
 
     return _assemble_anthropic_llm_response(
@@ -1088,7 +1093,7 @@ def stream_anthropic_with_callbacks(
                     blocks_by_index[idx] = blk
                 elif cb_type == "tool_use":
                     tid, tname = str(_field(cb, "id") or ""), str(_field(cb, "name") or "")
-                    blocks_by_index[idx] = {"type": "tool_use", "id": tid, "name": tname, "input": {}}
+                    blocks_by_index[idx] = {"type": "tool_use", "id": tid, "name": tname, "input": _field(cb, "input", {})}
                     tool_json_parts[idx] = []
                     if tname:
                         _emit_first()
@@ -1116,7 +1121,8 @@ def stream_anthropic_with_callbacks(
     finally:
         wrapped.close()
 
-    if not saw_message_stop and not (callbacks.is_interrupted and callbacks.is_interrupted()):
+    was_interrupted = bool(callbacks.is_interrupted and callbacks.is_interrupted())
+    if not saw_message_stop and not was_interrupted:
         raise EmptyStreamError("Anthropic stream closed prematurely without a message_stop event")
 
     tool_calls: list[ToolCall] = []
@@ -1124,11 +1130,11 @@ def stream_anthropic_with_callbacks(
     for idx in sorted(blocks_by_index):
         blk = blocks_by_index[idx]
         if blk.get("type") == "tool_use":
-            repaired_json, was_repaired = repair_tool_call_arguments_with_flag(
-                "".join(tool_json_parts.get(idx, [])) or "{}", str(blk.get("name") or "?")
-            )
-            blk["input"] = _parse_tool_input(repaired_json)
-            tool_calls.append(ToolCall(id=str(blk.get("id") or ""), name=str(blk.get("name") or ""), arguments=repaired_json, args_repaired=was_repaired))
+            if was_interrupted:
+                continue
+            raw_args = "".join(tool_json_parts.get(idx, [])) or blk["input"]
+            blk["input"] = complete_tool_arguments(raw_args, blk["name"])
+            tool_calls.append(ToolCall(id=blk["id"], name=blk["name"], arguments=json.dumps(blk["input"], ensure_ascii=False)))
             replay_blocks.append(blk)
         elif blk.get("type") != "text" or blk.get("text"):
             replay_blocks.append(blk)
@@ -1250,7 +1256,8 @@ class AnthropicClient(LLMClient):
                 kwargs["tool_choice"] = {"type": "any"}
             elif isinstance(tool_choice, dict):
                 fn = tool_choice.get("function")
-                kwargs["tool_choice"] = {"type": "tool", "name": str(fn["name"])} if isinstance(fn, dict) and fn.get("name") else dict(tool_choice)
+                chosen = fn.get("name") if isinstance(fn, dict) else tool_choice.get("name")
+                kwargs["tool_choice"] = {"type": "tool", "name": coerce_tool_name(chosen)} if chosen else dict(tool_choice)
 
         if thinking_param is not None:
             kwargs["thinking"] = thinking_param
@@ -1299,10 +1306,12 @@ class AnthropicClient(LLMClient):
     ) -> LLMResponse:
         del session_id  # Anthropic Messages API caches by prefix markers, not session_id
         target_model = model or self._model
+        aliases = tool_name_aliases(tools)
         route_key = thinking_replay_route_key(self._base_url, target_model, self._provider_name)
         resolved_cb = resolve_callbacks(
             callbacks, on_text_delta=on_text_delta, on_thinking_delta=on_thinking_delta,
             on_tool_call_start=on_tool_call_start, on_first_delta=on_first_delta, is_interrupted=is_interrupted,
+            tool_aliases=aliases,
         )
         client = self._get_sdk_client()
         req_opts = dict(
@@ -1332,7 +1341,7 @@ class AnthropicClient(LLMClient):
             return normalize_anthropic_response(client.messages.create(**kwargs), model=target_model, route_key=route_key)
 
         try:
-            return _execute()
+            return restore_tool_names(_execute(), aliases)
         except Exception as exc:
             err_msg = str(exc).lower()
             if getattr(exc, "status_code", None) == 400 and (
@@ -1342,7 +1351,7 @@ class AnthropicClient(LLMClient):
             ):
                 if self._thinking_tracker.mark_messages_rejected(route_key, messages) > 0:
                     logger.info("Anthropic rejected replayed thinking signature on route %s; retrying with thinking disabled", route_key)
-                    return _execute(disable_thinking=True)
+                    return restore_tool_names(_execute(disable_thinking=True), aliases)
             raise
 
     def close(self) -> None:

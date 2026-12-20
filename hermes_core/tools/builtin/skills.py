@@ -446,11 +446,18 @@ def _apply_skill_op(source: SkillSource, op: dict[str, Any]) -> tuple[Optional[d
         if existing is None:
             return None, f"Skill '{name}' not found."
         rel = file_path.replace("\\", "/").lstrip("/")
-        if rel not in existing.files:
-            return None, f"File '{rel}' not found in skill '{name}'."
-        updated = copy.deepcopy(existing)
-        del updated.files[rel]
-        source.save_skill(updated)
+        remove = getattr(source, "remove_skill_file", None)
+        if callable(remove):
+            if not remove(name, rel):
+                return None, f"Writable file '{rel}' not found in skill '{name}'."
+        else:
+            if rel not in existing.files:
+                return None, f"File '{rel}' not found in skill '{name}'."
+            updated = copy.deepcopy(existing)
+            del updated.files[rel]
+            source.save_skill(updated)
+            if source.get_skill_file(name, rel) is not None:
+                return None, f"Skill source did not remove '{rel}' from '{name}'."
         return {
             "action": "remove_file",
             "name": name,

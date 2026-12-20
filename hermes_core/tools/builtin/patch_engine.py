@@ -1740,16 +1740,15 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
 
     # Snapshot every file touched by this batch BEFORE mutating anything on disk so any
     # apply-phase failure can be rolled back atomically.
-    backups: dict[str, tuple[bool, Optional[str]]] = {}
+    backups: dict[str, Any] = {}
     for op in operations:
         for rel_path in (op.file_path, op.new_path):
             if not rel_path or rel_path in backups:
                 continue
             snap = file_ops.read_file_raw(rel_path)
-            if not snap.error and snap.content is not None:
-                backups[rel_path] = (True, snap.content)
-            else:
-                backups[rel_path] = (False, None)
+            if (snap.error or snap.content is None) and not getattr(snap, "not_found", False):
+                return PatchResult(success=False, error=f"Could not snapshot {rel_path}: {snap.error}")
+            backups[rel_path] = snap
 
     files: dict[str, list[str]] = {"created": [], "deleted": [], "modified": []}
     all_diffs: list[str] = []
@@ -1775,37 +1774,38 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
 
     if apply_errors:
         rollback_errors: list[str] = []
-        # Undo applied operations in reverse order, restoring original backups.
-        for op in reversed(applied_ops):
+        # Restore each touched entry once, even for overlapping add/delete/move operations.
+        # Restore original entries before removing temporary destinations of moves.
+        touched = dict.fromkeys(
+            path for op in reversed(applied_ops) for path in (op.file_path, op.new_path) if path
+        )
+        restore = getattr(file_ops, "restore_file", None)
+        for path in touched:
+            snap = backups[path]
+            if getattr(snap, "not_found", False):
+                continue
             try:
-                if op.operation is OperationType.MOVE and op.new_path:
-                    existed_dst, dst_orig = backups.get(op.new_path, (False, None))
-                    mv = file_ops.move_file(op.new_path, op.file_path)
-                    if mv.error:
-                        # Fallback: rewrite source from backup and remove dest.
-                        existed_src, src_orig = backups.get(op.file_path, (False, None))
-                        if existed_src and src_orig is not None:
-                            file_ops.write_file(op.file_path, src_orig)
-                        if not existed_dst:
-                            file_ops.delete_file(op.new_path)
-                    elif existed_dst and dst_orig is not None:
-                        file_ops.write_file(op.new_path, dst_orig)
-                elif op.operation is OperationType.ADD:
-                    existed, orig = backups.get(op.file_path, (False, None))
-                    if existed and orig is not None:
-                        rb = file_ops.write_file(op.file_path, orig)
-                    else:
-                        rb = file_ops.delete_file(op.file_path)
-                    if rb.error:
-                        rollback_errors.append(f"rollback {op.file_path}: {rb.error}")
-                elif op.operation in (OperationType.UPDATE, OperationType.DELETE):
-                    existed, orig = backups.get(op.file_path, (False, None))
-                    if existed and orig is not None:
-                        rb = file_ops.write_file(op.file_path, orig)
-                        if rb.error:
-                            rollback_errors.append(f"rollback {op.file_path}: {rb.error}")
+                rb = restore(path, snap) if callable(restore) else file_ops.write_file(path, snap.content)
+                if rb.error:
+                    rollback_errors.append(f"rollback {path}: {rb.error}")
             except Exception as exc:
-                rollback_errors.append(f"rollback {op.file_path}: {exc}")
+                rollback_errors.append(f"rollback {path}: {exc}")
+
+        for path in touched:
+            if not getattr(backups[path], "not_found", False):
+                continue
+            try:
+                current = file_ops.read_file_raw(path)
+                if getattr(current, "not_found", False):
+                    continue
+                if rollback_errors and any(op.new_path == path for op in applied_ops):
+                    rollback_errors.append(f"retained {path} because restoring other files failed")
+                    continue
+                rb = file_ops.delete_file(path)
+                if rb.error:
+                    rollback_errors.append(f"rollback {path}: {rb.error}")
+            except Exception as exc:
+                rollback_errors.append(f"rollback {path}: {exc}")
 
         rb_note = (
             "All earlier changes in this patch were rolled back."

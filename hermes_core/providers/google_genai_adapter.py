@@ -45,6 +45,7 @@ from typing import Any, Callable
 
 from hermes_core.providers.base import (
     EmptyStreamError,
+    InvalidProviderResponseError,
     LLMClient,
     LLMResponse,
     StreamCallbacks,
@@ -53,16 +54,19 @@ from hermes_core.providers.base import (
     UsageInfo,
     build_httpx_client,
     coerce_tool_name,
+    complete_tool_arguments,
     deterministic_call_id,
     normalize_finish_reason,
     normalize_reasoning_config,
     repair_tool_call_arguments_with_flag,
     resolve_callbacks,
+    restore_tool_names,
     safe_invoke,
     sanitize_structure_surrogates,
     sanitize_surrogates,
     strip_nullable_unions,
     tool_history_for_request,
+    tool_name_aliases,
 )
 from hermes_core.providers.metadata import get_model_max_output_tokens
 from hermes_core.runtime.timeouts import resolve_stream_stale_timeout
@@ -124,10 +128,16 @@ _GOOGLE_FINISH_REASON_MAP: dict[str, str] = {
     "SPII": "content_filter",
     "IMAGE_SAFETY": "content_filter",
     "IMAGE_PROHIBITED_CONTENT": "content_filter",
-    "MALFORMED_FUNCTION_CALL": "stop",
-    "UNEXPECTED_TOOL_CALL": "stop",
+    "IMAGE_RECITATION": "content_filter",
+    "MODEL_ARMOR": "content_filter",
+    "JAILBREAK": "content_filter",
+    "LANGUAGE": "failed",
+    "NO_IMAGE": "failed",
+    "IMAGE_OTHER": "failed",
+    "MALFORMED_FUNCTION_CALL": "failed",
+    "UNEXPECTED_TOOL_CALL": "failed",
     "FINISH_REASON_UNSPECIFIED": "stop",
-    "OTHER": "stop",
+    "OTHER": "failed",
 }
 
 
@@ -150,12 +160,27 @@ def require_google_genai_sdk() -> tuple[Any, Any]:
 # ── Schema Sanitization ─────────────────────────────────────────────────────
 
 
-def _sanitize_gemini_schema_node(node: Any) -> Any:
+def _sanitize_gemini_schema_node(
+    node: Any, *, root: dict[str, Any], path: str, active_refs: frozenset[str] = frozenset()
+) -> Any:
     """Recursively sanitize a JSON Schema for Google GenAI ``FunctionDeclaration``."""
     if isinstance(node, list):
-        return [_sanitize_gemini_schema_node(item) for item in node]
+        return [
+            _sanitize_gemini_schema_node(item, root=root, path=f"{path}[{i}]", active_refs=active_refs)
+            for i, item in enumerate(node)
+        ]
     if not isinstance(node, dict):
         return node
+    if "$ref" in node:
+        # Resolve before dropping definitions. Never fetch external references.
+        from hermes_core.tools.schemas import resolve_local_schema_ref
+
+        ref = node["$ref"]
+        resolved = resolve_local_schema_ref(node, root)
+        if not isinstance(ref, str) or ref in active_refs or "$ref" in resolved:
+            raise ValueError(f"Invalid function schema at {path}: unresolved or recursive $ref {ref!r}")
+        active_refs = active_refs | {ref}
+        node = resolved
 
     # Handle OpenAI-style type: ["string", "null"] -> "string"
     cleaned: dict[str, Any] = {}
@@ -174,10 +199,13 @@ def _sanitize_gemini_schema_node(node: Any) -> Any:
             continue
         if key == "properties" and isinstance(val, dict):
             cleaned["properties"] = {
-                str(pk): _sanitize_gemini_schema_node(pv) for pk, pv in val.items()
+                str(pk): _sanitize_gemini_schema_node(
+                    pv, root=root, path=f"{path}.properties.{pk}", active_refs=active_refs
+                )
+                for pk, pv in val.items()
             }
             continue
-        cleaned[key] = _sanitize_gemini_schema_node(val)
+        cleaned[key] = _sanitize_gemini_schema_node(val, root=root, path=f"{path}.{key}", active_refs=active_refs)
 
     # Ensure required keys exist in properties when properties is present
     if isinstance(cleaned.get("required"), list) and isinstance(cleaned.get("properties"), dict):
@@ -201,14 +229,14 @@ def convert_tools_to_google_genai(tools: list[dict[str, Any]] | None) -> list[di
             continue
         if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
             fn = tool["function"]
-            raw_name = str(fn.get("name") or "").strip()
+            raw_name = str(fn.get("name") or "")
             desc = str(fn.get("description") or "")
             params = fn.get("parameters")
         else:
-            raw_name = str(tool.get("name") or "").strip()
+            raw_name = str(tool.get("name") or "")
             desc = str(tool.get("description") or "")
             params = tool.get("parameters") or tool.get("input_schema")
-        if not raw_name:
+        if not raw_name.strip():
             continue
         name = coerce_tool_name(raw_name)
         decl: dict[str, Any] = {
@@ -216,8 +244,8 @@ def convert_tools_to_google_genai(tools: list[dict[str, Any]] | None) -> list[di
             "description": sanitize_surrogates(desc) or name,
         }
         if isinstance(params, dict):
-            collapsed = strip_nullable_unions(params, keep_nullable_hint=True)
-            sanitized = _sanitize_gemini_schema_node(sanitize_structure_surrogates(collapsed))
+            collapsed = sanitize_structure_surrogates(strip_nullable_unions(params, keep_nullable_hint=True))
+            sanitized = _sanitize_gemini_schema_node(collapsed, root=collapsed, path=f"{raw_name}.parameters")
             if isinstance(sanitized, dict) and sanitized.get("properties"):
                 sanitized.setdefault("type", "object")
                 decl["parameters"] = sanitized
@@ -246,7 +274,7 @@ def build_google_tool_config(
             return {
                 "function_calling_config": {
                     "mode": "ANY",
-                    "allowed_function_names": [coerce_tool_name(name.strip())],
+                    "allowed_function_names": [coerce_tool_name(name)],
                 }
             }
     return None
@@ -678,10 +706,12 @@ def _materialize_sdk_config(
             kwargs[direct_key] = config_dict[direct_key]
 
     if config_dict.get("function_declarations"):
-        decls = [
-            types_mod.FunctionDeclaration(**decl)
-            for decl in config_dict["function_declarations"]
-        ]
+        decls = []
+        for decl in config_dict["function_declarations"]:
+            try:
+                decls.append(types_mod.FunctionDeclaration(**decl))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid function schema for {decl['name']}: {exc}") from exc
         kwargs["tools"] = [types_mod.Tool(function_declarations=decls)]
 
     if isinstance(config_dict.get("tool_config"), dict):
@@ -798,20 +828,29 @@ def _read_field(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
-def _normalize_google_finish_reason(raw: Any, *, has_tool_calls: bool = False) -> str:
-    if has_tool_calls:
-        return "tool_calls"
-    if raw is None:
-        return "stop"
+def _google_reason_name(raw: Any) -> str:
     # Handle Enum members (e.g. FinishReason.STOP -> "STOP")
     val = getattr(raw, "value", raw)
     name = getattr(raw, "name", None)
     text = str(val or name or "").strip().upper()
     if "." in text:
         text = text.rsplit(".", 1)[-1]
-    if text in _GOOGLE_FINISH_REASON_MAP:
-        return _GOOGLE_FINISH_REASON_MAP[text]
-    return normalize_finish_reason(text, has_tool_calls=has_tool_calls)
+    return text
+
+
+def _normalize_google_finish_reason(raw: Any, *, has_tool_calls: bool = False) -> str:
+    text = _google_reason_name(raw)
+    reason = _GOOGLE_FINISH_REASON_MAP.get(text, normalize_finish_reason(text))
+    if has_tool_calls:
+        if reason not in ("stop", "tool_calls") or text == "FINISH_REASON_UNSPECIFIED":
+            raise InvalidProviderResponseError(f"Gemini tool turn ended with {text}")
+        return "tool_calls"
+    return reason
+
+
+def _google_block_reason(response: Any) -> str | None:
+    reason = _google_reason_name(_read_field(_read_field(response, "prompt_feedback"), "block_reason"))
+    return reason if reason and not reason.endswith("UNSPECIFIED") else None
 
 
 def _extract_part_fields(
@@ -831,13 +870,8 @@ def _extract_part_fields(
             return None, None, None, None
         name = coerce_tool_name(raw_name)
         raw_args = _read_field(fc, "args")
-        if isinstance(raw_args, dict):
-            args_dict = sanitize_structure_surrogates(copy.deepcopy(raw_args))
-            args_str = json.dumps(args_dict, ensure_ascii=False)
-            repaired_flag = False
-        else:
-            args_str, repaired_flag = repair_tool_call_arguments_with_flag(str(raw_args or "{}"), name)
-            args_dict = _parse_tool_args_dict(args_str)
+        args_dict = sanitize_structure_surrogates(copy.deepcopy(complete_tool_arguments({} if raw_args is None else raw_args, name)))
+        args_str = json.dumps(args_dict, ensure_ascii=False)
         fc_id = str(_read_field(fc, "id") or "") or deterministic_call_id(name, args_str, call_index)
         pdata: dict[str, Any] | None = {"thought_signature": sig_encoded} if sig_encoded else None
         tc = ToolCall(
@@ -845,7 +879,6 @@ def _extract_part_fields(
             name=name,
             arguments=args_str,
             provider_data=pdata,
-            args_repaired=repaired_flag,
         )
         replay: dict[str, Any] = {
             "function_call": {"id": fc_id, "name": name, "args": args_dict},
@@ -875,7 +908,7 @@ def normalize_google_genai_response(response: Any, *, model: str = "") -> LLMRes
     thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []
     replay_parts: list[dict[str, Any]] = []
-    raw_finish: Any = None
+    raw_finish: Any = _google_block_reason(response)
 
     if candidates:
         cand = candidates[0]
@@ -900,7 +933,7 @@ def normalize_google_genai_response(response: Any, *, model: str = "") -> LLMRes
 
     content_text = "".join(text_parts) if text_parts else None
     reasoning_text = "".join(thinking_parts) if thinking_parts else None
-    provider_data: dict[str, Any] = {}
+    provider_data: dict[str, Any] = {"google_finish_reason": _google_reason_name(raw_finish)} if raw_finish else {}
     if replay_parts:
         provider_data["google_content_parts"] = replay_parts
     if reasoning_text:
@@ -995,6 +1028,7 @@ def stream_google_genai_with_callbacks(
 
             candidates = _read_field(chunk, "candidates") or []
             if not candidates:
+                raw_finish = _google_block_reason(chunk) or raw_finish
                 continue
             cand = candidates[0]
             fr = _read_field(cand, "finish_reason")
@@ -1032,11 +1066,15 @@ def stream_google_genai_with_callbacks(
 
     content_text = "".join(text_parts) if text_parts else None
     reasoning_text = "".join(thinking_parts) if thinking_parts else None
-    if not content_text and not tool_calls and not reasoning_text and not was_interrupted:
+    if not was_interrupted and _google_reason_name(raw_finish) in ("", "FINISH_REASON_UNSPECIFIED"):
+        raise EmptyStreamError("Google GenAI stream closed without a finish reason")
+    if was_interrupted:
+        tool_calls.clear()
+    finish_reason = _normalize_google_finish_reason(raw_finish, has_tool_calls=bool(tool_calls))
+    if finish_reason == "stop" and not content_text and not reasoning_text and not was_interrupted:
         raise EmptyStreamError("Google GenAI stream closed with no content or tool calls")
 
-    finish_reason = _normalize_google_finish_reason(raw_finish, has_tool_calls=bool(tool_calls))
-    provider_data: dict[str, Any] = {}
+    provider_data: dict[str, Any] = {"google_finish_reason": _google_reason_name(raw_finish)} if raw_finish else {}
     if replay_parts:
         provider_data["google_content_parts"] = replay_parts
     if reasoning_text:
@@ -1240,6 +1278,7 @@ class GoogleGenAIClient(LLMClient):
         stream_stale_timeout: float | None = None,
     ) -> LLMResponse:
         del service_tier, prompt_cache, cache_ttl, static_system_prefix, session_id
+        aliases = tool_name_aliases(tools)
         target_model, contents_dicts, config_dict = self.build_request_payload(
             messages,
             tools=tools,
@@ -1262,6 +1301,7 @@ class GoogleGenAIClient(LLMClient):
             on_tool_call_start=on_tool_call_start,
             on_first_delta=on_first_delta,
             is_interrupted=is_interrupted,
+            tool_aliases=aliases,
         )
 
         client = self._get_sdk_client()
@@ -1289,7 +1329,7 @@ class GoogleGenAIClient(LLMClient):
                 stream_stale_timeout if stream_stale_timeout is not None else self._stream_stale_timeout,
                 reasoning_effort=eff_effort,
             )
-            return stream_google_genai_with_callbacks(
+            result = stream_google_genai_with_callbacks(
                 client,
                 model=target_model,
                 contents=sdk_contents,
@@ -1297,13 +1337,14 @@ class GoogleGenAIClient(LLMClient):
                 callbacks=resolved_cb,
                 stale_timeout=eff_stale,
             )
+            return restore_tool_names(result, aliases)
 
         resp = client.models.generate_content(
             model=target_model,
             contents=sdk_contents,
             config=sdk_config,
         )
-        return normalize_google_genai_response(resp, model=target_model)
+        return restore_tool_names(normalize_google_genai_response(resp, model=target_model), aliases)
 
     def close(self) -> None:
         with self._lock:

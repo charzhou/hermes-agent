@@ -528,6 +528,8 @@ def execute_code_tool(
     denied = _check_code_approval(code, eff_ctx)
     if denied is not None:
         return denied
+    if eff_ctx.interrupt_token is not None and eff_ctx.interrupt_token.is_interrupted():
+        return tool_error("Execution interrupted.", interrupted=True)
 
     raw_timeout = args.get("timeout")
     timeout = float(DEFAULT_TIMEOUT_SECONDS)

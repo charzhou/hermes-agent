@@ -19,6 +19,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from hermes_core.agent.message_flow import (
@@ -43,18 +44,14 @@ def _default_client_factory(provider_config: ProviderConfig) -> LLMClient:
     return create_llm_client(provider_config)
 
 
-def _provider_cache_key(cfg: ProviderConfig) -> tuple[Any, ...]:
-    """Hashable cache key distinguishing distinct auxiliary provider routes."""
-    return (
-        cfg.api_mode,
-        cfg.model,
-        cfg.base_url,
-        cfg.api_key,
-        cfg.api_version,
-        tuple(sorted(cfg.default_headers.items())),
-        cfg.ssl_verify,
-        cfg.client_cert,
-    )
+@dataclass(frozen=True)
+class _ProviderCacheKey:
+    """Compare the full config without serializing or hashing arbitrary extra_body values."""
+
+    config: ProviderConfig
+
+    def __hash__(self) -> int:
+        return hash((self.config.api_mode, self.config.model, self.config.base_url))
 
 
 class AuxiliaryClient:
@@ -80,7 +77,7 @@ class AuxiliaryClient:
     ) -> None:
         self._config = config
         self._primary_client = primary_client
-        self._primary_key = _provider_cache_key(config.provider)
+        self._primary_key = _ProviderCacheKey(config.provider)
         self._task_clients: dict[str, LLMClient] = dict(task_clients or {})
         self._client_factory: ClientFactoryFn = client_factory or _default_client_factory
         self._hook_registry = hook_registry
@@ -90,7 +87,7 @@ class AuxiliaryClient:
         self._redact_secrets = redact_secrets
 
         self._lock = threading.RLock()
-        self._owned_clients: dict[tuple[Any, ...], LLMClient] = {}
+        self._owned_clients: dict[_ProviderCacheKey, LLMClient] = {}
         self._closed = False
 
     def set_session_id(self, session_id: str) -> None:
@@ -109,9 +106,10 @@ class AuxiliaryClient:
         """Atomically update provider config/clients and evict stale owned auxiliary clients."""
         with self._lock:
             self._config = config
-            self._primary_key = _provider_cache_key(config.provider)
+            self._primary_key = _ProviderCacheKey(config.provider)
             if primary_client is not _UNSET:
                 self._primary_client = primary_client
+            factory_changed = client_factory is not None and self._client_factory is not client_factory
             if client_factory is not None:
                 self._client_factory = client_factory
             if redact_secrets is not None:
@@ -120,16 +118,16 @@ class AuxiliaryClient:
                 self._extra_secrets = tuple(extra_secrets)
 
             # Evict owned clients whose provider keys are no longer active
-            active_keys: set[tuple[Any, ...]] = set()
+            active_keys: set[_ProviderCacheKey] = set()
             if self._primary_client is None:
                 active_keys.add(self._primary_key)
             for prov in config.auxiliary_providers.values():
-                key = _provider_cache_key(prov)
+                key = _ProviderCacheKey(prov)
                 if self._primary_client is None or key != self._primary_key:
                     active_keys.add(key)
             stale_clients: list[LLMClient] = []
             for key in list(self._owned_clients):
-                if key not in active_keys:
+                if factory_changed or key not in active_keys:
                     stale_clients.append(self._owned_clients.pop(key))
 
         for client in stale_clients:
@@ -173,7 +171,7 @@ class AuxiliaryClient:
             if injected is not None:
                 return injected, provider_cfg
 
-            key = _provider_cache_key(provider_cfg)
+            key = _ProviderCacheKey(provider_cfg)
             if self._primary_client is not None and key == self._primary_key:
                 return self._primary_client, provider_cfg
 

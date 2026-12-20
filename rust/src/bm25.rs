@@ -14,9 +14,8 @@ thread_local! {
     ));
 }
 
-/// Exact equivalent of ``_TOKEN_RE.findall(_CAMEL.sub(" ", text).lower())``:
-/// splits CamelCase boundaries (``[a-z0-9][A-Z]`` and ``[A-Z][A-Z][a-z]``)
-/// and extracts lowercased ASCII alphanumeric tokens.
+/// Keep in sync with tool_search._words_python: CamelCase ASCII words and
+/// single characters plus overlapping pairs within each run of Han text.
 pub fn split_words(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -25,10 +24,32 @@ pub fn split_words(text: &str) -> Vec<String> {
     let len = bytes.len();
     let mut out: Vec<String> = Vec::with_capacity(len / 5 + 1);
     let mut start: Option<usize> = None;
+    let mut previous_han: Option<usize> = None;
 
     let mut i = 0usize;
     while i < len {
         let b = bytes[i];
+        if !b.is_ascii() {
+            if let Some(s) = start.take() {
+                out.push(text[s..i].to_ascii_lowercase());
+            }
+            let ch = text[i..].chars().next().unwrap();
+            let end = i + ch.len_utf8();
+            if matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+                | 0x20000..=0x2EE5F | 0x2F800..=0x2FA1F | 0x30000..=0x3347F)
+            {
+                if let Some(s) = previous_han {
+                    out.push(text[s..end].to_owned());
+                }
+                out.push(ch.to_string());
+                previous_han = Some(i);
+            } else {
+                previous_han = None;
+            }
+            i = end;
+            continue;
+        }
+        previous_han = None;
         if b.is_ascii_alphanumeric() {
             if let Some(s) = start {
                 let prev = bytes[i - 1];
@@ -60,6 +81,9 @@ pub fn split_words(text: &str) -> Vec<String> {
 
 #[inline]
 fn stem_cached(stemmer: &Stemmer, cache: &mut HashMap<String, String>, word: &str) -> String {
+    if !word.is_ascii() {
+        return word.to_owned();
+    }
     if let Some(hit) = cache.get(word) {
         return hit.clone();
     }
@@ -80,7 +104,7 @@ pub fn stem_word(word: &str) -> String {
     })
 }
 
-/// Split CamelCase + extract ASCII alphanumeric tokens + Snowball English stem in one pass.
+/// Tokenize the query and apply Snowball stemming to English words.
 pub fn tokenize_stem(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();

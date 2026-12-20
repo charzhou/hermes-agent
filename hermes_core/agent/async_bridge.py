@@ -1,14 +1,4 @@
-"""First-class async bridge for ``hermes-core`` synchronous turn execution.
-
-Provides:
-- :func:`arun_conversation`: executes ``agent.run_conversation(...)`` in a dedicated
-  worker thread (preserving ``contextvars``) while propagating ``asyncio.CancelledError``
-  directly into ``agent.interrupt(hard_cancel=True)``.
-- :func:`astream`: bridges real-time :class:`StreamEvent` emissions from the worker
-  thread into an ``asyncio.Queue`` via ``loop.call_soon_threadsafe``, yielding typed
-  events as tokens, tool calls, and lifecycle milestones arrive, with clean cancellation
-  and exception propagation.
-"""
+"""Async turn execution and ordered, lossless event delivery for native and sync agents."""
 
 from __future__ import annotations
 
@@ -27,6 +17,55 @@ logger = logging.getLogger(__name__)
 
 _SENTINEL = object()
 _DEFAULT_STREAM_QUEUE_MAXSIZE = 1024
+
+
+class _EventBuffer:
+    """Preserve callback order and apply backpressure to threaded producers.
+
+    A synchronous callback on the consumer loop cannot wait for that same loop.
+    Such bursts can exceed the high-water mark until the producer next yields.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._owner = threading.get_ident()
+        self._items: deque[Any] = deque()
+        self._condition = threading.Condition()
+        self._available = asyncio.Event()
+        self._closed = False
+
+    def put(self, item: Any) -> None:
+        on_loop = threading.get_ident() == self._owner
+        with self._condition:
+            while not on_loop and not self._closed and len(self._items) >= _DEFAULT_STREAM_QUEUE_MAXSIZE:
+                self._condition.wait()
+            if self._closed:
+                return
+            notify = not self._items
+            self._items.append(item)
+        if notify:
+            if on_loop:
+                self._available.set()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(self._available.set)
+
+    async def get(self) -> Any:
+        while True:
+            with self._condition:
+                if self._items:
+                    item = self._items.popleft()
+                    if len(self._items) == _DEFAULT_STREAM_QUEUE_MAXSIZE - 1:
+                        self._condition.notify_all()
+                    return item
+                self._available.clear()
+            await self._available.wait()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._items.clear()
+            self._condition.notify_all()
 
 
 def _invoke_interrupt(agent: Any, reason: str) -> None:
@@ -73,7 +112,7 @@ async def arun_conversation(
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            if acquired_flag[0]:
+            if acquired_flag[0] and not task.done():
                 _invoke_interrupt(agent, "asyncio task cancelled")
                 try:
                     await asyncio.wait_for(task, timeout=2.0)
@@ -104,7 +143,8 @@ async def arun_conversation(
     try:
         return await asyncio.shield(fut)
     except asyncio.CancelledError:
-        _invoke_interrupt(agent, "asyncio task cancelled")
+        if not fut.done():
+            _invoke_interrupt(agent, "asyncio task cancelled")
         # Give the worker a brief window to unwind cleanly without blocking forever.
         try:
             await asyncio.wait_for(fut, timeout=2.0)
@@ -130,181 +170,81 @@ async def astream(
     consuming task or closing the async iterator early triggers
     ``agent.interrupt(hard_cancel=True)`` at most once so execution terminates cleanly.
     """
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=_DEFAULT_STREAM_QUEUE_MAXSIZE)
+    buffer = _EventBuffer()
     worker_error: list[BaseException] = []
-    closed = threading.Event()
-    interrupted = False
+    acquired_flag = [False]
 
-    def _interrupt_once(reason: str) -> None:
-        nonlocal interrupted
-        if interrupted:
-            return
-        interrupted = True
-        _invoke_interrupt(agent, reason)
-
-    def _put_bounded(item: Any, is_sentinel: bool = False) -> None:
-        if not is_sentinel and closed.is_set():
-            return
-        if queue.full():
-            try:
-                dropped = queue.get_nowait()
-                if dropped is _SENTINEL:
-                    queue.put_nowait(_SENTINEL)
-                    return
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            queue.put_nowait(item)
-        except asyncio.QueueFull:
-            pass
-
-    native_fn = getattr(agent, "_arun_conversation_native", None)
-    if callable(native_fn):
-        loop_thread_id = threading.get_ident()
-        acquired_flag = [False]
-        pending: deque[tuple[Any, bool]] = deque()
-
-        def _drain_pending() -> None:
-            while True:
-                try:
-                    item, is_sentinel = pending.popleft()
-                except IndexError:
-                    break
-                _put_bounded(item, is_sentinel)
-
-        def _native_enqueue(item: Any, *, is_sentinel: bool = False) -> None:
-            if not is_sentinel and closed.is_set():
-                return
-            pending.append((item, is_sentinel))
-            if threading.get_ident() == loop_thread_id:
-                _drain_pending()
-            else:
-                try:
-                    loop.call_soon_threadsafe(_drain_pending)
-                except RuntimeError:
-                    pass
-
-        def _native_callback(event: StreamEvent) -> None:
-            if event_callback is not None:
-                try:
-                    event_callback(event)
-                except Exception:
-                    logger.debug("async_bridge: caller event_callback failed", exc_info=True)
-            _native_enqueue(event)
-
-        async def _runner() -> None:
-            try:
-                await native_fn(
-                    user_message,
-                    conversation_history=conversation_history,
-                    system_message=system_message,
-                    event_callback=_native_callback,
-                    _acquired_flag=acquired_flag,
-                    **kwargs,
-                )
-            except BaseException as exc:
-                worker_error.append(exc)
-            finally:
-                _native_enqueue(_SENTINEL, is_sentinel=True)
-
-        task = asyncio.create_task(_runner())
-        finished = False
-        try:
-            while True:
-                item = await queue.get()
-                if item is _SENTINEL:
-                    finished = True
-                    break
-                yield item
-            if worker_error:
-                raise worker_error[0]
-        except BaseException:
-            if not finished:
-                closed.set()
-                if acquired_flag[0]:
-                    _interrupt_once("async stream cancelled")
-            raise
-        finally:
-            closed.set()
-            if not finished:
-                if acquired_flag[0]:
-                    _interrupt_once("async stream closed")
-            if not task.done():
-                if acquired_flag[0]:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
-                    except BaseException:
-                        task.cancel()
-                        with contextlib.suppress(BaseException):
-                            await task
-                else:
-                    task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await task
-        return
-
-    def _enqueue(item: Any, *, is_sentinel: bool = False) -> None:
-        if not is_sentinel and closed.is_set():
-            return
-        try:
-            loop.call_soon_threadsafe(_put_bounded, item, is_sentinel)
-        except RuntimeError:
-            # Event loop already closed; ignore late notifications.
-            pass
-
-    def _bridged_callback(event: StreamEvent) -> None:
-        if event_callback is not None:
+    def _callback(event: StreamEvent) -> None:
+        if event_callback is not None and event_callback is not getattr(agent, "event_callback", None):
             try:
                 event_callback(event)
             except Exception:
                 logger.debug("async_bridge: caller event_callback failed", exc_info=True)
-        _enqueue(event)
+        buffer.put(event)
 
-    ctx = contextvars.copy_context()
-
-    def _worker() -> None:
-        try:
-            ctx.run(
-                agent.run_conversation,
-                user_message,
-                conversation_history=conversation_history,
-                system_message=system_message,
-                event_callback=_bridged_callback,
-                **kwargs,
-            )
-        except BaseException as exc:
-            worker_error.append(exc)
-        finally:
-            _enqueue(_SENTINEL, is_sentinel=True)
-
-    thread = threading.Thread(
-        target=_worker,
-        name=f"hermes-astream-{getattr(agent, 'session_id', 'session')}"[:40],
-        daemon=True,
+    turn_args = dict(
+        conversation_history=conversation_history,
+        system_message=system_message,
+        event_callback=_callback,
+        **kwargs,
     )
-    thread.start()
+    native_fn = getattr(agent, "_arun_conversation_native", None)
+    task = None
+    thread = None
+    if callable(native_fn):
+        async def _runner() -> None:
+            try:
+                await native_fn(user_message, _acquired_flag=acquired_flag, **turn_args)
+            except BaseException as exc:
+                worker_error.append(exc)
+            finally:
+                buffer.put(_SENTINEL)
 
-    finished = False
+        task = asyncio.create_task(_runner())
+    else:
+        ctx = contextvars.copy_context()
+
+        def _worker() -> None:
+            try:
+                acquired_flag[0] = True
+                ctx.run(agent.run_conversation, user_message, **turn_args)
+            except BaseException as exc:
+                worker_error.append(exc)
+            finally:
+                acquired_flag[0] = False
+                buffer.put(_SENTINEL)
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"hermes-astream-{getattr(agent, 'session_id', 'session')}"[:40],
+            daemon=True,
+        )
+        thread.start()
+
     try:
         while True:
-            item = await queue.get()
+            item = await buffer.get()
             if item is _SENTINEL:
-                finished = True
                 break
             yield item
         if worker_error:
             raise worker_error[0]
-    except BaseException:
-        if not finished:
-            closed.set()
-            _interrupt_once("async stream cancelled")
-        raise
     finally:
-        closed.set()
-        if not finished:
-            _interrupt_once("async stream closed")
-        with contextlib.suppress(BaseException):
+        buffer.close()
+        # A completed stream can still have unread events. Only signal a
+        # cancellation while its own turn holds the agent's turn lock.
+        active = acquired_flag[0] and (task is None or not task.done())
+        if active:
+            _invoke_interrupt(agent, "async stream closed")
+        if task is not None and not task.done():
+            if active:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if thread is not None:
             await asyncio.to_thread(thread.join, 1.0)
 
 

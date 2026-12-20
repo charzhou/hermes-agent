@@ -155,7 +155,8 @@ class MCPServerClient:
             blocked_tools=config.blocked_tools,
         )
         self._state = MCPServerState(name=config.name, transport=config.transport)
-        self._stack: Optional[AsyncExitStack] = None
+        self._owner: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
         self._session: Optional[Any] = None
         self._lock = asyncio.Lock()
 
@@ -240,42 +241,56 @@ class MCPServerClient:
 
         raise ValueError(f"Unsupported MCP transport: {cfg.transport!r}")
 
-    async def connect(self) -> list[MCPToolInfo]:
-        """Connect to the configured MCP server, initialize session, and discover tools."""
-        async with self._lock:
-            if self.is_connected:
-                return list(self._state.tools)
-            self._state.status = MCPServerStatus.CONNECTING
-            self._state.error = None
-
+    async def _serve(self, ready: asyncio.Future[list[MCPToolInfo]]) -> None:
+        """AnyIO transport and ClientSession cancel scopes are task-affine."""
+        try:
             ClientSession, _ = _require_mcp_sdk()
-            stack = AsyncExitStack()
-            try:
-                read_stream, write_stream = await asyncio.wait_for(
-                    self._open_transport(stack),
-                    timeout=float(self._config.timeout_seconds),
-                )
-                session = await stack.enter_async_context(
-                    ClientSession(read_stream, write_stream)
-                )
-                await asyncio.wait_for(
-                    session.initialize(),
-                    timeout=float(self._config.timeout_seconds),
-                )
-                self._stack = stack
-                self._session = session
-                tools = await self._discover_tools_locked()
+            async with AsyncExitStack() as stack:
+                async with asyncio.timeout(self._config.timeout_seconds):
+                    streams = await self._open_transport(stack)
+                    self._session = await stack.enter_async_context(ClientSession(*streams))
+                    await self._session.initialize()
+                    tools = await self._discover_tools_locked()
                 self._state.tools = tools
                 self._state.status = MCPServerStatus.CONNECTED
                 self._state.connected_at = time.time()
-                return list(tools)
-            except BaseException as exc:
-                with contextlib.suppress(Exception):
-                    await stack.aclose()
-                self._stack = None
-                self._session = None
-                self._state.status = MCPServerStatus.ERROR
-                self._state.error = f"{type(exc).__name__}: {exc}"
+                if not ready.done():
+                    ready.set_result(list(tools))
+                await self._stop.wait()
+        except BaseException as exc:
+            self._state.status = MCPServerStatus.ERROR
+            self._state.error = f"{type(exc).__name__}: {exc}"
+            if not ready.done():
+                ready.set_exception(exc)
+            elif not isinstance(exc, asyncio.CancelledError):
+                # No waiter remains after discovery. Keep the error on the
+                # state object without poisoning every subsequent reconnect.
+                logger.warning("MCP session %s exited abnormally", self.name, exc_info=True)
+        finally:
+            self._session = None
+            self._state.connected_at = None
+            if self._state.status != MCPServerStatus.ERROR:
+                self._state.status = MCPServerStatus.DISCONNECTED
+
+    async def connect(self) -> list[MCPToolInfo]:
+        """Start a per-connection owner and wait for bounded initial discovery."""
+        async with self._lock:
+            if self.is_connected:
+                return list(self._state.tools)
+            if self._owner is not None:
+                await self._owner
+            self._state.status = MCPServerStatus.CONNECTING
+            self._state.error = None
+            self._stop = asyncio.Event()
+            ready = asyncio.get_running_loop().create_future()
+            self._owner = asyncio.create_task(self._serve(ready), name=f"mcp-{self.name}")
+            try:
+                return await ready
+            except BaseException:
+                self._owner.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._owner
+                self._owner = None
                 raise
 
     async def _discover_tools_locked(self) -> list[MCPToolInfo]:
@@ -284,9 +299,13 @@ class MCPServerClient:
         discovered: list[MCPToolInfo] = []
         seen_registered: set[str] = set()
         cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
 
         while True:
             if cursor is not None:
+                if cursor in seen_cursors:
+                    raise RuntimeError(f"MCP server {self.name!r} repeated a pagination cursor")
+                seen_cursors.add(cursor)
                 list_tools_fn = self._session.list_tools
                 try:
                     lt_params = inspect.signature(list_tools_fn).parameters
@@ -367,7 +386,8 @@ class MCPServerClient:
         async with self._lock:
             if not self.is_connected:
                 raise RuntimeError(f"MCP server '{self._config.name}' is not connected.")
-            tools = await self._discover_tools_locked()
+            async with asyncio.timeout(self._config.timeout_seconds):
+                tools = await self._discover_tools_locked()
             self._state.tools = tools
             return list(tools)
 
@@ -394,14 +414,22 @@ class MCPServerClient:
     async def close(self) -> None:
         """Cleanly close the MCP session and underlying transport."""
         async with self._lock:
-            stack = self._stack
-            self._stack = None
-            self._session = None
+            self._stop.set()
+            owner = self._owner
+            if owner is not None:
+                try:
+                    async with asyncio.timeout(self._config.timeout_seconds):
+                        await asyncio.shield(owner)
+                except TimeoutError:
+                    owner.cancel()
+                    await asyncio.gather(owner, return_exceptions=True)
+                    raise
+                finally:
+                    if owner.done():
+                        self._owner = None
             self._state.status = MCPServerStatus.DISCONNECTED
             self._state.connected_at = None
-            if stack is not None:
-                with contextlib.suppress(Exception):
-                    await stack.aclose()
+            self._state.tools = []
 
 
 __all__ = [

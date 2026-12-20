@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable
 from hermes_core.providers.base import (
     coerce_tool_name,
     deterministic_call_id,
+    normalize_finish_reason,
     repair_tool_call_arguments,
     sanitize_surrogates,
 )
@@ -65,14 +66,6 @@ _TOOLCALL_UNCLOSED_RE = re.compile(
 )
 _TOOLCALL_PLACEHOLDER = "[processing...]"
 
-_FINISH_REASON_ALIASES: dict[str, str] = {
-    "max_tokens": "length",
-    "end": "stop",
-    "end_turn": "stop",
-    "tool_use": "tool_calls",
-    "function_call": "tool_calls",
-}
-
 _PROVIDER_TOOL_ID_PREFIXES = ("chatcmpl-tool-",)
 _IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 
@@ -82,6 +75,8 @@ _PERSISTENCE_ONLY_KEYS = frozenset({
     "timestamp",
     "finish_reason",
     "api_content",
+    "token_count",
+    "metadata",
 })
 
 
@@ -171,14 +166,6 @@ def flatten_message_text(content: Any) -> str:
                     parts.append(text)
         return "\n".join(parts)
     return ""
-
-
-def normalize_finish_reason(raw: Any) -> Any:
-    """Normalize provider finish/stop reasons to lowercase OpenAI contract values."""
-    if not isinstance(raw, str) or not raw:
-        return raw
-    lowered = raw.strip().lower()
-    return _FINISH_REASON_ALIASES.get(lowered, lowered)
 
 
 # ── Surrogate & wire payload sanitization ────────────────────────────────────
@@ -722,6 +709,22 @@ def build_tool_result_message(
     tool_call_id: str,
 ) -> dict[str, Any]:
     """Construct a canonical ``role="tool"`` message."""
+    # ToolExecutor serializes its redacted result for hooks and callers. Only
+    # unpack an explicitly tagged envelope, never an arbitrary JSON tool result.
+    envelope = content
+    if isinstance(content, str) and ('"_multimodal"' in content or '"__hermes_multimodal__"' in content):
+        try:
+            envelope = fast_loads(content)
+        except (ValueError, RecursionError):
+            pass
+    if isinstance(envelope, dict) and (
+        envelope.get("_multimodal") is True or envelope.get("__hermes_multimodal__") is True
+    ):
+        blocks = envelope.get("content")
+        if isinstance(blocks, list):
+            content = blocks
+        else:
+            content = str(envelope.get("text") or "[Unsupported multimodal tool result]")
     return {
         "role": "tool",
         "name": tool_name,

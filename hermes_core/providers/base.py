@@ -376,13 +376,17 @@ def resolve_callbacks(
     on_tool_call_start: Callable[[str], None] | None = None,
     on_first_delta: Callable[[], None] | None = None,
     is_interrupted: Callable[[], bool] | None = None,
+    tool_aliases: dict[str, str] | None = None,
 ) -> StreamCallbacks:
     """Merge an optional :class:`StreamCallbacks` container with direct callback kwargs."""
     base = callbacks or StreamCallbacks()
+    on_start = on_tool_call_start if on_tool_call_start is not None else base.on_tool_call_start
     return StreamCallbacks(
         on_text_delta=on_text_delta if on_text_delta is not None else base.on_text_delta,
         on_thinking_delta=on_thinking_delta if on_thinking_delta is not None else base.on_thinking_delta,
-        on_tool_call_start=on_tool_call_start if on_tool_call_start is not None else base.on_tool_call_start,
+        on_tool_call_start=(
+            (lambda name: on_start(tool_aliases.get(name, name))) if tool_aliases and on_start else on_start
+        ),
         on_first_delta=on_first_delta if on_first_delta is not None else base.on_first_delta,
         is_interrupted=is_interrupted if is_interrupted is not None else base.is_interrupted,
     )
@@ -603,6 +607,7 @@ def make_same_origin_redirect_hook(
 
 _FINISH_REASON_ALIASES: dict[str, str] = {
     "max_tokens": "length",
+    "max_output_tokens": "length",
     "end": "stop",
     "end_turn": "stop",
     "stop_sequence": "stop",
@@ -643,7 +648,35 @@ def coerce_tool_name(name: Any, fallback: str = "invalid_tool_call") -> str:
     if _VALID_TOOL_NAME_RE.fullmatch(name):
         return name
     coerced = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "_", name.strip())).strip("_")
-    return coerced[:64] or fallback
+    if not name.strip():
+        return fallback
+    # Preserve valid names verbatim. Distinct names such as "docs.search" and
+    # "docs_search" must never identify the same handler on the wire.
+    suffix = hashlib.sha256(name.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{(coerced or 'tool')[:51]}_{suffix}"
+
+
+def tool_name_aliases(tools: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Build an inverse name map for one request, rejecting even explicit alias collisions."""
+    originals: dict[str, str] = {}
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            continue
+        definition = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = definition.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        wire = coerce_tool_name(name)
+        if originals.setdefault(wire, name) != name:
+            raise ValueError(f"Invalid function schema: conflicting tool names for {wire!r}")
+    return {wire: name for wire, name in originals.items() if wire != name}
+
+
+def restore_tool_names(response: LLMResponse, aliases: dict[str, str]) -> LLMResponse:
+    """Resolve provider aliases back to registry names before the agent dispatches calls."""
+    for call in response.tool_calls:
+        call.name = aliases.get(call.name, call.name)
+    return response
 
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
@@ -791,6 +824,18 @@ def repair_tool_call_arguments(raw_args: Any, tool_name: str = "?") -> str:
     """
     repaired, _ = repair_tool_call_arguments_with_flag(raw_args, tool_name)
     return repaired
+
+
+def complete_tool_arguments(raw: Any, name: str) -> dict[str, Any]:
+    """Require a complete argument object before dispatch, without guessing missing fields."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise InvalidProviderResponseError(f"Invalid or incomplete arguments for {name}") from exc
+    if not isinstance(raw, dict):
+        raise InvalidProviderResponseError(f"Expected a JSON argument object for {name}")
+    return raw
 
 
 def _text_of_content(content: Any) -> str:

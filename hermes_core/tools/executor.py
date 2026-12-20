@@ -9,19 +9,23 @@ applies secret redaction, and bounds error payloads.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import inspect
 import json
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from hermes_core.runtime.async_utils import (
+    acall_with_timeout,
     aresolve_maybe_awaitable,
-    resolve_maybe_awaitable,
+    call_with_timeout,
 )
+from hermes_core.runtime.context import InterruptToken
 from hermes_core.runtime.fast_json import fast_dumps, fast_loads
 from hermes_core.runtime.redaction import redact_terminal_output, redact_text
 from hermes_core.tools.registry import (
@@ -742,6 +746,9 @@ def _invoke_handler_raw(
     use_async_slot: bool = False,
 ) -> Any:
     """Invoke *handler* adapting cleanly to ``(args, ctx)``, ``(args)``, or ``**kwargs``."""
+    # The turn may have been cancelled while waiting for hooks or executor capacity.
+    if ctx.interrupt_token is not None and ctx.interrupt_token.is_interrupted():
+        return tool_error("Tool execution interrupted.", interrupted=True)
     if entry is not None:
         if use_async_slot:
             plan = entry._async_handler_plan
@@ -993,8 +1000,6 @@ async def _run_pre_hooks_async(
     ctx: ToolExecutionContext,
 ) -> tuple[dict[str, Any], Optional[str], bool]:
     """Async sequential ``pre_tool_call`` pipeline with timeout & fail-closed guarantees."""
-    import asyncio
-
     from hermes_core.runtime.hooks import _prepare_entry_call
 
     entries = hook_reg.list_hooks("pre_tool_call")
@@ -1054,6 +1059,50 @@ def _extract_result_status(result_str: str) -> tuple[str, Optional[str]]:
         except ValueError:
             pass
     return "ok", None
+
+
+def _bounded_result(
+    entry: ToolEntry, output: str, status: str, error: str | None
+) -> tuple[str, str, str | None]:
+    """Never splice a JSON object, array, or multimodal envelope into invalid JSON."""
+    limit = entry.max_result_size_chars
+    if limit is None or len(output) <= limit:
+        return output, status, error
+    size = int(limit)
+    if output.lstrip().startswith(("{", "[")):
+        error = error or f"Tool result exceeds limit of {size} characters"
+        # Avoid reintroducing raw exception text after redaction.
+        for replacement in (tool_error("Result too large"), tool_error("Too large"), '{"error":1}', '{}', '0'):
+            if len(replacement) <= size:
+                return replacement, "error", error
+    marker = "… [truncated]" if size >= 14 else "…"
+    return output[:size - len(marker)] + marker, status, error
+
+
+@contextlib.contextmanager
+def _handler_scope(
+    entry: ToolEntry, ctx: ToolExecutionContext
+) -> Iterator[ToolExecutionContext]:
+    """Send cooperative cancellation to the timed-out handler only."""
+    if entry.execution_timeout is None:
+        yield ctx
+        return
+    parent = ctx.interrupt_token
+    token = parent.create_child() if parent else InterruptToken()
+    handler_ctx = ctx.with_call()
+    handler_ctx.interrupt_token = token
+    try:
+        yield handler_ctx
+    except TimeoutError as exc:
+        reason = f"Tool '{entry.name}' timed out after {entry.execution_timeout:g}s"
+        token.cancel(reason)
+        raise TimeoutError(reason) from exc
+    except asyncio.CancelledError:
+        token.cancel("Tool execution cancelled")
+        raise
+    finally:
+        if parent:
+            parent.detach_child(token)
 
 
 # ---------------------------------------------------------------------------
@@ -1381,8 +1430,11 @@ class ToolExecutor:
         status = "ok"
         error_msg: Optional[str] = None
         try:
-            raw_res = _invoke_handler_raw(entry.handler, args, eff_ctx, entry=entry)
-            resolved_res = resolve_maybe_awaitable(raw_res)
+            with _handler_scope(entry, eff_ctx) as handler_ctx:
+                resolved_res = call_with_timeout(
+                    lambda: _invoke_handler_raw(entry.handler, args, handler_ctx, entry=entry),
+                    entry.execution_timeout,
+                )
             output = self._finalize_output(
                 resolved_res,
                 tool_name=resolved_name,
@@ -1402,6 +1454,7 @@ class ToolExecutor:
                 output, tool_name=resolved_name, args=args, ctx=eff_ctx
             )
 
+        output, status, error_msg = _bounded_result(entry, output, status, error_msg)
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 3)
         if hook_reg is not None and hook_reg.has_hooks("post_tool_call"):
             post_results = hook_reg.fire(
@@ -1420,7 +1473,7 @@ class ToolExecutor:
             )
             for pr in post_results:
                 if isinstance(pr, Mapping) and isinstance(pr.get("result"), str):
-                    output = pr["result"]
+                    output, status, error_msg = _bounded_result(entry, pr["result"], status, error_msg)
 
         return ToolExecutionResult(
             tool_name=resolved_name,
@@ -1548,14 +1601,14 @@ class ToolExecutor:
             async_handler = getattr(entry.handler, "_hermes_async_handler", None)
             use_async = callable(async_handler)
             target_handler = async_handler if use_async else entry.handler
-            raw_res = _invoke_handler_raw(
-                target_handler,
-                args,
-                eff_ctx,
-                entry=entry,
-                use_async_slot=use_async,
-            )
-            resolved_res = await aresolve_maybe_awaitable(raw_res)
+            with _handler_scope(entry, eff_ctx) as handler_ctx:
+                resolved_res = await acall_with_timeout(
+                    lambda: _invoke_handler_raw(
+                        target_handler, args, handler_ctx, entry=entry, use_async_slot=use_async,
+                    ),
+                    entry.execution_timeout,
+                    native_async=inspect.iscoroutinefunction(target_handler),
+                )
             output = self._finalize_output(
                 resolved_res,
                 tool_name=resolved_name,
@@ -1575,6 +1628,7 @@ class ToolExecutor:
                 output, tool_name=resolved_name, args=args, ctx=eff_ctx
             )
 
+        output, status, error_msg = _bounded_result(entry, output, status, error_msg)
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 3)
         if hook_reg is not None and hook_reg.has_hooks("post_tool_call"):
             post_results = await hook_reg.afire(
@@ -1593,7 +1647,7 @@ class ToolExecutor:
             )
             for pr in post_results:
                 if isinstance(pr, Mapping) and isinstance(pr.get("result"), str):
-                    output = pr["result"]
+                    output, status, error_msg = _bounded_result(entry, pr["result"], status, error_msg)
 
         return ToolExecutionResult(
             tool_name=resolved_name,

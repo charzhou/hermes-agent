@@ -25,14 +25,12 @@ pub fn estimate_tokens_rough_impl(text: &str) -> usize {
 
 #[inline]
 fn is_cjk_dense(cp: u32) -> bool {
-    // Exact range match for _CJK_DENSE_RE:
-    // [\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]
+    // Match hermes_core.providers.metadata._CJK_DENSE_RE.
     matches!(
         cp,
-        0x3000..=0x303F
-            | 0x3040..=0x30FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
+        0x1100..=0x11FF
+            | 0x2E80..=0x9FFF
+            | 0xA960..=0xA97F
             | 0xAC00..=0xD7AF
             | 0xF900..=0xFAFF
             | 0xFF00..=0xFFEF

@@ -2,7 +2,7 @@
 
 - Chat Completions: wire sanitization, ``max_completion_tokens`` vs ``max_tokens`` selection,
   content-addressed ``prompt_cache_key`` (<=64 chars), ``stream_options={"include_usage": True}``
-  with one-shot fallback, streaming tool-call accumulator with JSON argument repair, SSE error
+  with one-shot fallback, streaming tool-call accumulator with complete JSON validation, SSE error
   frames, refusal -> ``content_filter``, and mid-stream ``is_interrupted()``.
 - OpenAI Responses API: stateless ``store=False`` conversion with ``input_text`` / ``output_text``,
   ``_WireCallIds`` dedup and 64-char clamping, encrypted reasoning replay guarded by provenance,
@@ -34,17 +34,20 @@ from hermes_core.providers.base import (
     base_url_hostname,
     build_httpx_client,
     coerce_tool_name,
+    complete_tool_arguments,
     deterministic_call_id,
     normalize_finish_reason,
     normalize_reasoning_config,
-    repair_tool_call_arguments_with_flag,
     resolve_callbacks,
+    restore_tool_names,
     safe_invoke,
     sanitize_structure_surrogates,
     sanitize_surrogates,
     strip_nullable_unions,
     tool_history_for_request,
+    tool_name_aliases,
 )
+from hermes_core.providers.error_classifier import FailoverReason, classify_api_error
 from hermes_core.providers.metadata import get_model_max_output_tokens, openai_model_rejects_reasoning
 from hermes_core.runtime.timeouts import resolve_stream_stale_timeout
 
@@ -58,7 +61,7 @@ _OPENAI_GATEWAY_SENTINEL = "hermes-gateway-injected-auth"
 _SIDECAR_STRIP_KEYS: frozenset[str] = frozenset({
     "codex_reasoning_items", "codex_message_items", "anthropic_content_blocks",
     "google_content_parts", "display_kind", "display_metadata", "timestamp",
-    "finish_reason", "api_content",
+    "finish_reason", "api_content", "token_count", "metadata",
 })
 _MAX_RESPONSES_CALL_ID_LEN = 64
 _MAX_PROMPT_CACHE_KEY_LEN = 64
@@ -175,7 +178,16 @@ def sanitize_chat_messages(
         if role == "tool":
             if out.get("content") is None:
                 out["content"] = ""
-            elif not isinstance(out["content"], (str, list)):
+            elif isinstance(out["content"], list):
+                # Chat tool messages accept text only. Do not feed encoded
+                # images to the model as literal text.
+                out["content"] = "\n".join(
+                    part if isinstance(part, str) else str(part.get("text") or "")
+                    if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text")
+                    else "[Non-text tool result omitted: Chat accepts text only]"
+                    for part in out["content"]
+                )
+            elif not isinstance(out["content"], str):
                 out["content"] = str(out["content"])
         elif role == "assistant":
             tcs = out.get("tool_calls")
@@ -227,6 +239,10 @@ def sanitize_chat_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, An
 # ── Chat Completions Tool-Call Streaming Accumulator ────────────────────────
 
 
+def _tool_arguments_json(raw: Any, name: str) -> str:
+    return json.dumps(complete_tool_arguments(raw, name), ensure_ascii=False, separators=(",", ":"))
+
+
 class _ToolCallAccumulator:
     """Assemble streamed OpenAI ``tool_calls`` deltas into normalized :class:`ToolCall` items."""
 
@@ -236,6 +252,10 @@ class _ToolCallAccumulator:
         self._id_to_slot: dict[str, int] = {}
         self._on_tool_call_start = on_tool_call_start
         self._notified_slots: set[int] = set()
+
+    @property
+    def has_calls(self) -> bool:
+        return bool(self._slots)
 
     def feed(self, tc_delta: Any) -> None:
         idx, tc_id, fn = _field(tc_delta, "index"), _field(tc_delta, "id"), _field(tc_delta, "function")
@@ -276,9 +296,9 @@ class _ToolCallAccumulator:
             if not raw_name:
                 continue
             name = coerce_tool_name(raw_name)
-            repaired_args, was_repaired = repair_tool_call_arguments_with_flag("".join(slot["args_parts"]) or "{}", name)
-            tc_id = slot["id"] or deterministic_call_id(name, repaired_args, pos)
-            tool_calls.append(ToolCall(id=tc_id, name=name, arguments=repaired_args, args_repaired=was_repaired))
+            args = _tool_arguments_json("".join(slot["args_parts"]), name)
+            tc_id = slot["id"] or deterministic_call_id(name, args, pos)
+            tool_calls.append(ToolCall(id=tc_id, name=name, arguments=args))
         return tool_calls
 
 
@@ -314,6 +334,8 @@ def normalize_chat_completion_response(response: Any, *, model: str = "") -> LLM
 
     tool_calls: list[ToolCall] = []
     raw_tcs = _field(msg, "tool_calls")
+    if raw_tcs and (not raw_finish or normalize_finish_reason(raw_finish) not in ("stop", "tool_calls")):
+        raise InvalidProviderResponseError(f"Chat tool turn ended with {raw_finish}")
     if isinstance(raw_tcs, list):
         for idx, tc in enumerate(raw_tcs):
             fn = _field(tc, "function")
@@ -321,9 +343,7 @@ def normalize_chat_completion_response(response: Any, *, model: str = "") -> LLM
             if not raw_name:
                 continue
             name = coerce_tool_name(raw_name)
-            raw_args = _field(fn, "arguments")
-            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
-            repaired_args, was_repaired = repair_tool_call_arguments_with_flag(args_str, name)
+            args = _tool_arguments_json(_field(fn, "arguments"), name)
             pdata: dict[str, Any] = {}
             tc_extra = tc if isinstance(tc, dict) else getattr(tc, "model_extra", None)
             if isinstance(tc_extra, dict) and tc_extra.get("extra_content") is not None:
@@ -331,9 +351,9 @@ def normalize_chat_completion_response(response: Any, *, model: str = "") -> LLM
             fn_sig = _field(fn, "thought_signature")
             if fn_sig is not None:
                 pdata["thought_signature"] = fn_sig
-            tc_id = str(_field(tc, "id") or "") or deterministic_call_id(name, repaired_args, idx)
+            tc_id = str(_field(tc, "id") or "") or deterministic_call_id(name, args, idx)
             tool_calls.append(
-                ToolCall(id=tc_id, name=name, arguments=repaired_args, provider_data=pdata or None, args_repaired=was_repaired)
+                ToolCall(id=tc_id, name=name, arguments=args, provider_data=pdata or None)
             )
 
     if refusal and not content and not tool_calls:
@@ -460,7 +480,11 @@ def _stream_chat_completions(
     if not saw_any_chunk and not was_interrupted:
         raise EmptyStreamError("Chat Completions stream returned zero chunks")
 
-    tool_calls = acc.finalize()
+    if not was_interrupted and not raw_finish:
+        raise EmptyStreamError("Chat Completions stream closed without a finish_reason")
+    if not was_interrupted and acc.has_calls and normalize_finish_reason(raw_finish) not in ("stop", "tool_calls"):
+        raise InvalidProviderResponseError(f"Chat tool turn ended with {raw_finish}")
+    tool_calls = [] if was_interrupted else acc.finalize()
     content_text = "".join(text_parts) if text_parts else None
     reasoning_text = "".join(reasoning_parts) if reasoning_parts else None
     if refusal_parts and not content_text and not tool_calls:
@@ -516,11 +540,20 @@ class _WireCallIds:
         return queue.pop(0) if queue else self._clamp(raw_id, seq)
 
 
+def _responses_issuer_kind(base_url: str | None, provider_name: str) -> str:
+    """Bind replay to the configured endpoint without persisting URLs or credentials."""
+    endpoint = (base_url or OPENAI_DEFAULT_BASE_URL).strip().rstrip("/")
+    kind = f"{provider_name}_responses"
+    if endpoint == OPENAI_DEFAULT_BASE_URL:
+        return kind
+    return f"{kind}:{hashlib.sha256(endpoint.encode()).hexdigest()}"
+
+
 def _responses_issuer_matches(item: dict[str, Any], *, issuer_kind: str, model: str) -> bool:
     item_kind, item_model = item.get("_issuer_kind"), item.get("_issuer_model")
-    if item_kind and item_kind != issuer_kind:
+    if item_kind != issuer_kind:
         return False
-    if item_model and model and _bare_model(str(item_model)) != _bare_model(model):
+    if model and item_model != model:
         return False
     return True
 
@@ -560,11 +593,11 @@ def convert_messages_to_responses_input(
     model: str = "",
     base_url: str | None = None,
     provider_name: str = "openai",
-    issuer_kind: str = "openai_responses",
+    issuer_kind: str | None = None,
     drop_replay_item_ids: bool = False,
 ) -> tuple[str | None, list[dict[str, Any]]]:
     """Convert canonical chat messages to OpenAI Responses API ``(instructions, input_items)``."""
-    del base_url, provider_name
+    issuer_kind = issuer_kind or _responses_issuer_kind(base_url, provider_name)
     effective = tool_history_for_request(messages, tools, tool_choice=tool_choice)
     system_parts: list[str] = []
     input_items: list[dict[str, Any]] = []
@@ -674,7 +707,34 @@ def convert_tools_to_responses(tools: list[dict[str, Any]] | None) -> list[dict[
     return result
 
 
+def _normalize_tool_choice(choice: Any, *, responses: bool) -> Any:
+    if not isinstance(choice, dict) or choice.get("type") != "function":
+        return choice
+    function = choice.get("function") or choice
+    if not isinstance(function, dict) or not function.get("name"):
+        raise ValueError("Invalid function schema: tool_choice requires a function name")
+    name = coerce_tool_name(function["name"])
+    if responses:
+        return {"type": "function", "name": name}
+    return {"type": "function", "function": {"name": name}}
+
+
 # ── OpenAI Responses API Normalization & Streaming ──────────────────────────
+
+
+def _raise_responses_error(error: Any, status: str) -> None:
+    details = _to_plain_dict(error)
+    if not details and error:
+        details = {"code": _field(error, "code"), "message": _field(error, "message") or str(error)}
+    if not details.get("code"):
+        details["code"] = status
+    code = details["code"]
+    body = {"error": details, "status": status}
+    raise ProviderStreamError(
+        status_code=code if isinstance(code, int) else None,
+        body=body,
+        raw_text=json.dumps(body, default=str),
+    )
 
 
 def normalize_responses_response(
@@ -694,6 +754,10 @@ def normalize_responses_response(
 
     resp_model = str(_field(response, "model") or model)
     resp_id, status = _field(response, "id"), _field(response, "status")
+    if status in ("failed", "cancelled", "canceled") or _field(response, "error"):
+        _raise_responses_error(_field(response, "error"), status or "failed")
+    if status in ("queued", "in_progress"):
+        raise InvalidProviderResponseError(f"Responses API returned nonterminal status {status}")
     incomplete_details = _field(response, "incomplete_details")
 
     for out_idx, item in enumerate(output_items):
@@ -701,7 +765,7 @@ def normalize_responses_response(
         if itype == "reasoning":
             plain = _to_plain_dict(item)
             if plain.get("encrypted_content"):
-                plain["_issuer_kind"], plain["_issuer_model"] = issuer_kind, resp_model
+                plain["_issuer_kind"], plain["_issuer_model"] = issuer_kind, model or resp_model
                 codex_reasoning_items.append(plain)
             for s in _field(item, "summary") or []:
                 stext = _field(s, "text")
@@ -720,34 +784,40 @@ def normalize_responses_response(
                     if rtxt := str(_field(part, "refusal") or ""):
                         refusal_parts.append(rtxt)
         elif itype == "function_call":
+            if status == "incomplete" or _field(item, "status") not in (None, "completed"):
+                raise InvalidProviderResponseError("Responses API returned an incomplete function call")
             raw_name = str(_field(item, "name") or "").strip()
             if not raw_name:
                 continue
             name = coerce_tool_name(raw_name)
-            raw_args = _field(item, "arguments")
-            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
-            repaired_args, was_repaired = repair_tool_call_arguments_with_flag(args_str, name)
+            args = _tool_arguments_json(_field(item, "arguments"), name)
             item_id = _field(item, "id")
-            call_id = str(_field(item, "call_id") or item_id or deterministic_call_id(name, repaired_args, out_idx))
+            call_id = str(_field(item, "call_id") or item_id or deterministic_call_id(name, args, out_idx))
             pdata: dict[str, Any] = {"call_id": call_id, "_codex_output_index": out_idx}
             if item_id:
                 pdata["response_item_id"] = str(item_id)
             tool_calls.append(
-                ToolCall(id=call_id, name=name, arguments=repaired_args, provider_data=pdata, args_repaired=was_repaired)
+                ToolCall(id=call_id, name=name, arguments=args, provider_data=pdata)
             )
 
-    if not text_parts:
-        ot = _field(response, "output_text")
+    if not output_items:
+        # SDK output_text is a computed property. Reading it when output is
+        # missing raises, and aggregating structured items includes commentary.
+        fields = response if isinstance(response, dict) else getattr(response, "__dict__", {})
+        ot = fields.get("output_text")
+        extra = getattr(response, "model_extra", None)
+        if not ot and isinstance(extra, dict):
+            ot = extra.get("output_text")
         if isinstance(ot, str) and ot:
             text_parts.append(ot)
 
     content_text = "".join(text_parts) if text_parts else None
     reasoning_text = "\n\n".join(reasoning_parts) if reasoning_parts else None
 
-    if status == "incomplete":
-        raw_reason = str(_field(incomplete_details, "reason") or "length")
-    elif refusal_parts and not content_text and not tool_calls:
+    if refusal_parts and not content_text and not tool_calls:
         content_text, raw_reason = "".join(refusal_parts), "content_filter"
+    elif status == "incomplete":
+        raw_reason = str(_field(incomplete_details, "reason") or "incomplete")
     else:
         raw_reason = "tool_calls" if tool_calls else "stop"
 
@@ -787,7 +857,6 @@ class _ResponsesStreamAssembler:
         self._item_phase_by_id: dict[str, str] = {}
         self._last_summary_index: int | None = None
         self._completed_response: Any = None
-        self._saw_terminal = False
         self._saw_first_delta = False
 
     def _emit_first(self) -> None:
@@ -798,15 +867,9 @@ class _ResponsesStreamAssembler:
     def feed(self, event: Any) -> None:
         etype = str(_field(event, "type") or "")
 
-        if etype in ("error", "response.failed"):
-            err = _field(_field(event, "response"), "error") if etype == "response.failed" else (_field(event, "error") or event)
-            err_dict = err if isinstance(err, dict) else (_to_plain_dict(err) or {"message": str(err)})
-            code = err_dict.get("code")
-            raise ProviderStreamError(
-                status_code=code if isinstance(code, int) else None,
-                body={"error": err_dict},
-                raw_text=json.dumps({"error": err_dict}, default=str),
-            )
+        if etype in ("error", "response.failed", "response.cancelled", "response.canceled"):
+            err = (_field(event, "error") or event) if etype == "error" else _field(_field(event, "response"), "error")
+            _raise_responses_error(err, etype.removeprefix("response."))
 
         if etype == "response.output_item.added":
             item = _field(event, "item")
@@ -825,6 +888,7 @@ class _ResponsesStreamAssembler:
                     "call_id": str(_field(item, "call_id") or item_id or key),
                     "name": name,
                     "args_parts": [],
+                    "status": _field(item, "status"),
                     "output_index": _field(event, "output_index") or len(self._fc_order),
                 }
                 if key not in self._fc_order:
@@ -869,20 +933,23 @@ class _ResponsesStreamAssembler:
             item_id, args = str(_field(event, "item_id") or ""), _field(event, "arguments")
             if item_id in self._fc_by_item_id and isinstance(args, str):
                 self._fc_by_item_id[item_id]["args_parts"] = [args]
+                self._fc_by_item_id[item_id]["status"] = "completed"
 
         elif etype == "response.output_item.done":
             item = _field(event, "item")
             if item is not None and _field(item, "type") == "function_call":
                 item_id = str(_field(item, "id") or _field(item, "call_id") or "")
                 if item_id in self._fc_by_item_id:
+                    self._fc_by_item_id[item_id]["status"] = _field(item, "status") or "completed"
                     if name := _field(item, "name"):
                         self._fc_by_item_id[item_id]["name"] = coerce_tool_name(name)
                     if isinstance(args := _field(item, "arguments"), str):
                         self._fc_by_item_id[item_id]["args_parts"] = [args]
 
         elif etype in ("response.completed", "response.incomplete"):
-            self._saw_terminal = True
-            self._completed_response = _field(event, "response")
+            self._completed_response = _field(event, "response") or {}
+            if etype == "response.incomplete" and _field(self._completed_response, "status") != "incomplete":
+                self._completed_response = {**_to_plain_dict(self._completed_response), "status": "incomplete"}
 
     def _build_streamed_tool_calls(self) -> list[ToolCall]:
         tool_calls: list[ToolCall] = []
@@ -892,14 +959,17 @@ class _ResponsesStreamAssembler:
             if not raw_name:
                 continue
             name = coerce_tool_name(raw_name)
-            repaired, was_repaired = repair_tool_call_arguments_with_flag("".join(slot["args_parts"]) or "{}", name)
+            args = "".join(slot["args_parts"])
+            if slot["status"] not in (None, "completed") or not args:
+                raise InvalidProviderResponseError(f"Responses stream did not finish function call {name}")
+            args = _tool_arguments_json(args, name)
             pdata: dict[str, Any] = {"call_id": slot["call_id"], "_codex_output_index": slot["output_index"]}
             if slot["id"]:
                 pdata["response_item_id"] = slot["id"]
             tool_calls.append(
                 ToolCall(
-                    id=slot["call_id"] or deterministic_call_id(name, repaired, pos),
-                    name=name, arguments=repaired, provider_data=pdata, args_repaired=was_repaired,
+                    id=slot["call_id"] or deterministic_call_id(name, args, pos),
+                    name=name, arguments=args, provider_data=pdata,
                 )
             )
         return tool_calls
@@ -909,29 +979,30 @@ class _ResponsesStreamAssembler:
             resp = normalize_responses_response(self._completed_response, model=self._model, issuer_kind=self._issuer_kind)
             if not resp.content and self._text_parts:
                 resp.content = "".join(self._text_parts)
+            if not resp.content and not resp.tool_calls and self._refusal_parts:
+                resp.content = "".join(self._refusal_parts)
+                resp.finish_reason = "content_filter"
             if not resp.reasoning and self._reasoning_parts:
                 resp.reasoning = "".join(self._reasoning_parts)
                 resp.provider_data.setdefault("reasoning_content", resp.reasoning)
-            if not resp.tool_calls and self._fc_order:
+            if was_interrupted:
+                resp.tool_calls.clear()
+            elif not resp.tool_calls and self._fc_order:
+                if resp.finish_reason != "stop":
+                    raise InvalidProviderResponseError("Responses stream ended before function calls completed")
                 if streamed_tcs := self._build_streamed_tool_calls():
                     resp.tool_calls = streamed_tcs
-                    if resp.finish_reason == "stop":
-                        resp.finish_reason = "tool_calls"
+                    resp.finish_reason = "tool_calls"
             return resp
 
-        if not self._saw_terminal and not was_interrupted:
+        if not was_interrupted:
             raise EmptyStreamError("OpenAI Responses stream closed without a response.completed event")
 
-        tool_calls = self._build_streamed_tool_calls()
         content_text = "".join(self._text_parts) if self._text_parts else None
         reasoning_text = "".join(self._reasoning_parts) if self._reasoning_parts else None
-        if self._refusal_parts and not content_text and not tool_calls:
-            content_text, finish_reason = "".join(self._refusal_parts), "content_filter"
-        else:
-            finish_reason = "tool_calls" if tool_calls else "stop"
         provider_data = {"reasoning_content": reasoning_text} if reasoning_text else {}
         return LLMResponse(
-            content=content_text, tool_calls=tool_calls, finish_reason=finish_reason,
+            content=content_text, finish_reason="interrupted",
             reasoning=reasoning_text, usage=UsageInfo(), model=self._model, provider_data=provider_data,
         )
 
@@ -1097,7 +1168,7 @@ class OpenAIClient(LLMClient):
         if wire_tools:
             kwargs["tools"] = wire_tools
             if tool_choice is not None:
-                kwargs["tool_choice"] = tool_choice
+                kwargs["tool_choice"] = _normalize_tool_choice(tool_choice, responses=False)
 
         if (eff_max := (max_tokens or self._max_output_tokens)) is not None:
             kwargs["max_completion_tokens" if _uses_max_completion_tokens(target_model, self._base_url) else "max_tokens"] = eff_max
@@ -1136,7 +1207,7 @@ class OpenAIClient(LLMClient):
         instructions, input_items = convert_messages_to_responses_input(
             messages, tools=tools, tool_choice=tool_choice, model=target_model,
             base_url=self._base_url, provider_name=self._provider_name,
-            issuer_kind=f"{self._provider_name}_responses", drop_replay_item_ids=drop_replay_item_ids,
+            drop_replay_item_ids=drop_replay_item_ids,
         )
         wire_tools = convert_tools_to_responses(tools)
 
@@ -1146,7 +1217,7 @@ class OpenAIClient(LLMClient):
         if wire_tools:
             kwargs["tools"] = wire_tools
             if tool_choice is not None:
-                kwargs["tool_choice"] = tool_choice
+                kwargs["tool_choice"] = _normalize_tool_choice(tool_choice, responses=True)
         if (eff_max := (max_tokens or self._max_output_tokens or get_model_max_output_tokens(target_model))) is not None:
             kwargs["max_output_tokens"] = eff_max
 
@@ -1184,9 +1255,11 @@ class OpenAIClient(LLMClient):
     ) -> LLMResponse:
         del cache_ttl  # OpenAI prompt caching uses automatic prefix / prompt_cache_key
         target_model = model or self._model
+        aliases = tool_name_aliases(tools)
         resolved_cb = resolve_callbacks(
             callbacks, on_text_delta=on_text_delta, on_thinking_delta=on_thinking_delta,
             on_tool_call_start=on_tool_call_start, on_first_delta=on_first_delta, is_interrupted=is_interrupted,
+            tool_aliases=aliases,
         )
         eff_effort = reasoning_effort or (
             reasoning.get("effort") if isinstance(reasoning, dict)
@@ -1205,19 +1278,42 @@ class OpenAIClient(LLMClient):
         )
 
         if self._api_mode == "responses":
-            issuer_kind = f"{self._provider_name}_responses"
-            kwargs = self.build_responses_request_kwargs(messages, **common)
-            if stream:
-                return _stream_responses_api(
-                    client, kwargs, callbacks=resolved_cb, model=target_model,
-                    issuer_kind=issuer_kind, stale_timeout=eff_stale,
-                )
-            return normalize_responses_response(client.responses.create(**kwargs), model=target_model, issuer_kind=issuer_kind)
+            issuer_kind = _responses_issuer_kind(self._base_url, self._provider_name)
 
-        kwargs = self.build_chat_request_kwargs(messages, stop=stop, **common)
-        if stream:
-            return _stream_chat_completions(client, kwargs, callbacks=resolved_cb, model=target_model, stale_timeout=eff_stale)
-        return normalize_chat_completion_response(client.chat.completions.create(**kwargs), model=target_model)
+            def _send(payload: dict[str, Any]) -> LLMResponse:
+                if stream:
+                    return _stream_responses_api(
+                        client, payload, callbacks=resolved_cb, model=target_model,
+                        issuer_kind=issuer_kind, stale_timeout=eff_stale,
+                    )
+                return normalize_responses_response(
+                    client.responses.create(**payload), model=target_model, issuer_kind=issuer_kind
+                )
+
+            kwargs = self.build_responses_request_kwargs(messages, **common)
+            try:
+                result = _send(kwargs)
+            except Exception as exc:
+                if (
+                    not any(item.get("encrypted_content") for item in kwargs["input"])
+                    or classify_api_error(exc).reason is not FailoverReason.invalid_encrypted_content
+                    or (resolved_cb.is_interrupted and resolved_cb.is_interrupted())
+                ):
+                    raise
+                # Remove only provider-specific state on a fresh outbound copy.
+                # Tool call IDs and the original stored transcript remain intact.
+                clean_input = [
+                    {k: v for k, v in item.items() if k != "id"}
+                    for item in kwargs["input"] if item.get("type") != "reasoning"
+                ]
+                result = _send({**kwargs, "input": clean_input})
+        else:
+            kwargs = self.build_chat_request_kwargs(messages, stop=stop, **common)
+            if stream:
+                result = _stream_chat_completions(client, kwargs, callbacks=resolved_cb, model=target_model, stale_timeout=eff_stale)
+            else:
+                result = normalize_chat_completion_response(client.chat.completions.create(**kwargs), model=target_model)
+        return restore_tool_names(result, aliases)
 
     def close(self) -> None:
         with self._lock:

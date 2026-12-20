@@ -47,7 +47,15 @@ _FRONTMATTER_END_RE = re.compile(r"\r?\n---[ \t]*(?:\r?\n|\Z)")
 def normalize_message_dict(message: Mapping[str, Any] | MessageRecord) -> dict[str, Any]:
     """Convert a ``MessageRecord`` or mapping into a detached message dictionary."""
     if isinstance(message, MessageRecord):
-        return message.to_api_message()
+        row = message.to_api_message()
+        row["timestamp"] = message.timestamp
+        if message.token_count is not None:
+            row["token_count"] = message.token_count
+        if message.metadata:
+            row["metadata"] = message.metadata
+        if message.id is not None:
+            row["id"] = message.id
+        return copy.deepcopy(row)
     return copy.deepcopy(dict(message))
 
 
@@ -283,17 +291,37 @@ class ScopedSessionStore(SessionStore):
         return self._strip_record(self._inner.get_session(self._ns(session_id) or ""))
 
     def save_session(self, record: SessionRecord) -> None:
+        cloned = copy.deepcopy(record)
         if self._native:
-            cloned = copy.deepcopy(record)
             cloned.tenant_id = self._tenant_id
             self._inner.save_session(cloned, tenant_id=self._tenant_id)  # type: ignore[call-arg]
-            return
-        cloned = copy.deepcopy(record)
-        cloned.session_id = self._ns(cloned.session_id) or ""
-        if cloned.parent_session_id:
-            cloned.parent_session_id = self._ns(cloned.parent_session_id)
-        cloned.tenant_id = self._tenant_id
-        self._inner.save_session(cloned)
+        else:
+            cloned.session_id = self._ns(cloned.session_id) or ""
+            if cloned.parent_session_id:
+                cloned.parent_session_id = self._ns(cloned.parent_session_id)
+            cloned.tenant_id = ""
+            self._inner.save_session(cloned)
+        record.message_revision = cloned.message_revision
+
+    def add_usage(self, session_id: str, usage: Mapping[str, int]) -> None:
+        method = getattr(type(self._inner), "add_usage", None)
+        if method is None or method is SessionStore.add_usage:
+            super().add_usage(session_id, usage)
+        elif self._native:
+            self._inner.add_usage(session_id, usage, tenant_id=self._tenant_id)
+        else:
+            self._inner.add_usage(self._ns(session_id) or "", usage)
+
+    def update_prompt(self, session_id: str, system_prompt: str, *, system_message: str | None = None) -> None:
+        method = getattr(type(self._inner), "update_prompt", None)
+        if method is None or method is SessionStore.update_prompt:
+            super().update_prompt(session_id, system_prompt, system_message=system_message)
+        elif self._native:
+            self._inner.update_prompt(
+                session_id, system_prompt, system_message=system_message, tenant_id=self._tenant_id
+            )
+        else:
+            self._inner.update_prompt(self._ns(session_id) or "", system_prompt, system_message=system_message)
 
     def append_message(self, session_id: str, message: Mapping[str, Any] | MessageRecord) -> None:
         if self._native:
@@ -305,11 +333,14 @@ class ScopedSessionStore(SessionStore):
         self,
         session_id: str,
         messages: Sequence[Mapping[str, Any] | MessageRecord],
+        *,
+        expected_revision: int | None = None,
     ) -> None:
+        kwargs = {} if expected_revision is None else {"expected_revision": expected_revision}
         if self._native:
-            self._inner.update_messages(session_id, messages, tenant_id=self._tenant_id)  # type: ignore[call-arg]
-            return
-        self._inner.update_messages(self._ns(session_id) or "", messages)
+            self._inner.update_messages(session_id, messages, tenant_id=self._tenant_id, **kwargs)
+        else:
+            self._inner.update_messages(self._ns(session_id) or "", messages, **kwargs)
 
     def list_sessions(
         self,
@@ -326,18 +357,23 @@ class ScopedSessionStore(SessionStore):
                 tenant_id=self._tenant_id,
             )
         prefix = self._prefix()
-        all_sessions = self._inner.list_sessions(
-            limit=max(limit + offset, 500),
-            offset=0,
-            parent_session_id=self._ns(parent_session_id) if parent_session_id else None,
-        )
-        filtered = [
-            self._strip_record(s)
-            for s in all_sessions
-            if s.session_id.startswith(prefix)
-        ]
-        sliced = [s for s in filtered if s is not None][max(0, offset) : max(0, offset) + max(0, limit)]
-        return sliced
+        if limit <= 0:
+            return []
+        offset = max(0, offset)
+        matches: list[SessionRecord] = []
+        cursor = 0
+        parent = self._ns(parent_session_id) if parent_session_id else None
+        previous = None
+        while len(matches) < offset + limit:
+            page = self._inner.list_sessions(limit=256, offset=cursor, parent_session_id=parent)
+            if not page:
+                break
+            if page[0].session_id == previous:
+                raise RuntimeError("SessionStore.list_sessions did not advance its offset")
+            previous = page[0].session_id
+            matches.extend(s for s in page if s.session_id.startswith(prefix))
+            cursor += len(page)
+        return [self._strip_record(s) for s in matches[offset : offset + limit]]
 
     def delete_session(self, session_id: str) -> bool:
         if self._native:
@@ -361,12 +397,21 @@ class ScopedSessionStore(SessionStore):
                 tenant_id=self._tenant_id,
             )
         prefix = self._prefix()
-        raw_hits = self._inner.search_messages(
-            query,
-            limit=max(limit * 5, 100),
-            session_id=self._ns(session_id) if session_id is not None else None,
-            roles=roles,
-        )
+        if limit <= 0:
+            return []
+        # The legacy search API has no offset. Expand the ranked prefix until
+        # enough tenant hits are visible or there are no more candidates.
+        fetch = max(100, limit)
+        while True:
+            raw_hits = self._inner.search_messages(
+                query,
+                limit=fetch,
+                session_id=self._ns(session_id) if session_id is not None else None,
+                roles=roles,
+            )
+            if len(raw_hits) < fetch or sum(h.session_id.startswith(prefix) for h in raw_hits) >= limit:
+                break
+            fetch *= 2
         out: list[SearchHit] = []
         for hit in raw_hits:
             if not hit.session_id.startswith(prefix):

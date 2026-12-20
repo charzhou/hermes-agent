@@ -18,6 +18,7 @@ import contextlib
 import difflib
 import errno
 import fnmatch
+import functools
 import json
 import logging
 import os
@@ -403,13 +404,15 @@ def _looks_like_read_gutter_paste(content: str) -> bool:
 
 def _atomic_write_text(path: str, content: str) -> None:
     """Atomically write *content* while preserving existing mode and in-workspace symlinks."""
-    target_path = os.path.realpath(path) if os.path.islink(path) else path
-    existing_mode: Optional[int] = None
     try:
-        existing_mode = stat.S_IMODE(os.stat(target_path).st_mode)
-    except OSError:
-        existing_mode = None
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        mode = 0o644
+    _replace_text(path, content, mode)
 
+
+def _replace_text(path: str, content: str, mode: int) -> None:
+    target_path = os.path.realpath(path) if os.path.islink(path) else path
     parent = os.path.dirname(target_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -419,8 +422,7 @@ def _atomic_write_text(path: str, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(content)
-        with contextlib.suppress(OSError):
-            os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o644)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, target_path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -620,6 +622,20 @@ def read_file_tool(
 # ---------------------------------------------------------------------------
 
 
+def _file_transaction(handler):
+    """Cover the entire read/approval/write cycle, including multi-path rollbacks."""
+    @functools.wraps(handler)
+    def wrapped(args, ctx=None):
+        if ctx is None:
+            return handler(args, ctx)
+        with ctx.file_edit_lock:
+            if ctx.interrupt_token is not None and ctx.interrupt_token.is_set():
+                return tool_error("File operation interrupted.", interrupted=True)
+            return handler(args, ctx)
+    return wrapped
+
+
+@_file_transaction
 def write_file_tool(
     args: dict[str, Any],
     ctx: Optional[ToolExecutionContext] = None,
@@ -650,6 +666,8 @@ def write_file_tool(
     if denied is not None:
         return denied
 
+    if ctx and ctx.interrupt_token is not None and ctx.interrupt_token.is_set():
+        return tool_error("File operation interrupted.", interrupted=True)
     existed = os.path.exists(resolved)
     try:
         _atomic_write_text(resolved, content)
@@ -691,7 +709,7 @@ def _unified_diff(old_text: str, new_text: str, label: str, max_lines: int = 120
 
 
 class _V4AOpOutcome:
-    __slots__ = ("content", "error", "not_found", "_too_large")
+    __slots__ = ("content", "error", "not_found", "_too_large", "mode", "link")
 
     def __init__(
         self,
@@ -700,11 +718,15 @@ class _V4AOpOutcome:
         error: Optional[str] = None,
         not_found: bool = False,
         too_large: bool = False,
+        mode: int | None = None,
+        link: str | None = None,
     ) -> None:
         self.content = content
         self.error = error
         self.not_found = not_found
         self._too_large = too_large
+        self.mode = mode
+        self.link = link
 
 
 class _LocalV4AFileOps:
@@ -726,13 +748,15 @@ class _LocalV4AFileOps:
             return _V4AOpOutcome(error=f"Path is a directory: '{path}'")
         try:
             with open(full, "rb") as bf:
+                mode = stat.S_IMODE(os.fstat(bf.fileno()).st_mode)
                 raw = bf.read()
+            link = os.readlink(full) if os.path.islink(full) else None
         except OSError as exc:
             return _V4AOpOutcome(error=str(exc))
         if b"\x00" in raw[:8192]:
             return _V4AOpOutcome(error=f"Cannot patch binary file '{path}' (contains null bytes).")
         try:
-            return _V4AOpOutcome(content=raw.decode("utf-8"))
+            return _V4AOpOutcome(content=raw.decode("utf-8"), mode=mode, link=link)
         except UnicodeDecodeError as exc:
             return _V4AOpOutcome(
                 error=f"Cannot patch '{path}': file is not valid UTF-8 ({exc}). Refusing to corrupt non-UTF-8 bytes."
@@ -742,6 +766,20 @@ class _LocalV4AFileOps:
         full = self._resolve(path)
         try:
             _atomic_write_text(full, content)
+            return _V4AOpOutcome()
+        except OSError as exc:
+            return _V4AOpOutcome(error=str(exc))
+
+    def restore_file(self, path: str, snapshot: _V4AOpOutcome) -> _V4AOpOutcome:
+        full = self._resolve(path)
+        try:
+            if snapshot.content is None or snapshot.mode is None:
+                return _V4AOpOutcome(error="Missing original file contents or mode")
+            if snapshot.link is not None and not os.path.islink(full):
+                if os.path.lexists(full):
+                    os.unlink(full)
+                os.symlink(snapshot.link, full)
+            _replace_text(full, snapshot.content, snapshot.mode)
             return _V4AOpOutcome()
         except OSError as exc:
             return _V4AOpOutcome(error=str(exc))
@@ -773,6 +811,7 @@ class _LocalV4AFileOps:
             return _V4AOpOutcome(error=str(exc))
 
 
+@_file_transaction
 def patch_tool(
     args: dict[str, Any],
     ctx: Optional[ToolExecutionContext] = None,
@@ -820,6 +859,8 @@ def patch_tool(
                 if denied is not None:
                     return denied
 
+        if ctx and ctx.interrupt_token is not None and ctx.interrupt_token.is_set():
+            return tool_error("File operation interrupted.", interrupted=True)
         file_ops = _LocalV4AFileOps(base)
         result = apply_v4a_operations(operations, file_ops)
         if not result.success or result.error:
@@ -916,6 +957,8 @@ def patch_tool(
     if denied is not None:
         return denied
 
+    if ctx and ctx.interrupt_token is not None and ctx.interrupt_token.is_set():
+        return tool_error("File operation interrupted.", interrupted=True)
     try:
         _atomic_write_text(resolved, new_content)
     except OSError as exc:
