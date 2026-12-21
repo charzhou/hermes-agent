@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | `BASE` | [`364f6582025d4c9c85690e1030924699f175b02d`](https://github.com/NousResearch/hermes-agent/commit/364f6582025d4c9c85690e1030924699f175b02d) | `core` 与两条 main 各自的共同祖先，用于追溯最初的行为 |
 | `CORE` | [`af83586a4867dc808b0c1d642e9bba79cfdd4583`](https://github.com/charzhou/hermes-agent/tree/af83586a4867dc808b0c1d642e9bba79cfdd4583) | 初次对比时的 `core` 提交，用于复算下表的历史统计 |
-| SDK 源码 | [`d0031499d0000c55459ef36dbbbe1638e47b9dc3`](https://github.com/charzhou/hermes-agent/tree/d0031499d0000c55459ef36dbbbe1638e47b9dc3) | 本手册对应的源码和回归测试，可直接按此提交复现 |
+| SDK 历史快照 | [`d0031499d0000c55459ef36dbbbe1638e47b9dc3`](https://github.com/charzhou/hermes-agent/tree/d0031499d0000c55459ef36dbbbe1638e47b9dc3) | 首次跟进 main 时的修复与回归测试。后续性能改动另见[基准与复现](../benchmarks/README.md) |
 | `FORK` | [`d77eef08a741dc5b1475c1b1596fba3f4a5b2bf5`](https://github.com/charzhou/hermes-agent/tree/d77eef08a741dc5b1475c1b1596fba3f4a5b2bf5) | `origin/main` 本次观察到的位置 |
 | `PUBLIC` | [`f66d9bf540d4422931dd41ea06590847d42f41c3`](https://github.com/NousResearch/hermes-agent/tree/f66d9bf540d4422931dd41ea06590847d42f41c3) | 官方 main 本次观察到的位置 |
 
@@ -67,6 +67,14 @@
 | `hermes_state.py`、`agent/session_persistence.py`、`persistence/sqlite/conversation/_store/`、`session_rules/` | `runtime/protocols.py`、`persistence/base.py`、`persistence/sqlite_store.py`、`persistence/memory_store.py` | 历史原子替换、旧库升级、租户搜索、用量累计和故障恢复。`test_persistence.py`、`test_store_consistency.py` |
 | `tools/session_search_tool.py`、`persistence/conversation/search.py`、`gateway/session_identity.py` | `tools/builtin/session_search.py`、`persistence/base.py`、`runtime/protocols.py` | 列表、按 ID 读取、搜索与结果展开的可见范围。先查 `test_store_consistency.py`，再补宿主的成员级访问用例 |
 | `tools/skills_tool.py`、`tools/skill_manager_tool.py`、`tools/memory_tool.py`、`agent/curator.py` | `tools/builtin/skills.py`、`tools/builtin/memory.py`、`agent/curator.py`、`persistence/memory_store.py` | 附件保留、编辑冲突、审批与会话结束写入。`test_tool_regressions.py` |
+
+跟进回合和模型协议时，还要检查以下 SDK 本地实现。上游快照仍以本文开头的提交为准。
+
+| 变更方向 | 需要同步核对的代码与测试 |
+| --- | --- |
+| 模型传输与重试 | [共享请求和流解析](../hermes_core/providers/_transport.py) 供四种协议的同步和原生异步调用使用。核对开启请求时的回退、流终态、工具回放、令牌中断和关闭顺序，运行 [异步协议测试](../tests/test_native_async_providers.py) |
+| 历史修复、压缩与工具声明 | 同时检查 [历史索引](../hermes_core/agent/_transcript.py)、[Rust 批处理](../rust/src/messages.rs) 与 Python 回退。变更字段或令牌规则时要使快速路径拒绝无法等价处理的输入。运行 [历史差分测试](../tests/test_transcript_index.py) |
+| 回合调度和存储 | 检查 [回合队列](../hermes_core/agent/_turn_lock.py)、[执行器](../hermes_core/runtime/execution.py) 和两个循环的提交边界。运行 [隔离和取消测试](../tests/test_execution_pools.py)。跨进程分配继续由宿主负责 |
 
 另有两处容易漏查。官方线的 `agent/shell_hooks/` 在本次 `origin/main` 还是 `agent/shell_hooks.py`，找不到原路径时按类名和测试名搜索。SDK 的 `_accel.py`、`runtime/fast_json.py` 和 [`rust/src/`](../rust/src/) 另有本地优化，移植搜索、文本和序列化逻辑时要检查 Python 与原生实现的一致性（`test_native_parity.py`）。
 

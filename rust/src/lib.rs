@@ -7,6 +7,7 @@
 
 mod approval;
 mod bm25;
+mod messages;
 mod patch;
 mod redaction;
 mod text_ops;
@@ -205,5 +206,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_indent_flexible_spans_fast, m)?)?;
     m.add_function(wrap_pyfunction!(find_trimmed_boundary_spans_fast, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_tokens_rough_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(messages::estimate_text_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(messages::clone_message_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(messages::snapshot_message_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(messages::clean_chat_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(messages::copy_clean_schema, m)?)?;
     Ok(())
 }

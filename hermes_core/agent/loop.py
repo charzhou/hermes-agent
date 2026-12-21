@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
-import copy
 import json
 import logging
 import time
@@ -40,6 +39,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from hermes_core.agent._transcript import TranscriptIndex, commit_history, load_history, prior_call_ids, should_compress
 from hermes_core.agent.compression import ContextCompressor
 from hermes_core.agent.iteration_budget import allows_another_model_call
 from hermes_core.agent.message_flow import (
@@ -165,24 +165,6 @@ def _redact_value(agent: AIAgent, value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_redact_value(agent, v) for v in value)
     return value
-
-
-def _collect_prior_tool_call_ids(messages: Sequence[Mapping[str, Any]]) -> set[str]:
-    """Collect all tool_call IDs already used in prior history turns."""
-    taken: set[str] = set()
-    for msg in messages:
-        if not isinstance(msg, Mapping):
-            continue
-        for tc in msg.get("tool_calls") or ():
-            if isinstance(tc, Mapping):
-                for key in ("id", "call_id"):
-                    val = tc.get(key)
-                    if isinstance(val, str) and val:
-                        taken.add(val)
-        tid = msg.get("tool_call_id")
-        if isinstance(tid, str) and tid:
-            taken.add(tid)
-    return taken
 
 
 def _sync_provider_block_tool_ids(
@@ -416,13 +398,13 @@ def _plan_compression(
     )
 
 
-def _finish_compression(
+def _compression_change(
     agent: AIAgent,
     plan: _CompressionPlan,
     messages: list[dict[str, Any]],
     compressed: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], bool]:
-    """Only the owning turn may commit the result. No worker thread calls this."""
+) -> bool | None:
+    """Validate at the turn boundary before submitting a transcript replacement."""
     if (
         agent.session_id != plan.session_id
         or agent._message_revision != plan.revision
@@ -439,10 +421,21 @@ def _finish_compression(
                 data={"compressed": False, "cancelled": True},
             )
         )
-        return messages, False
-    changed = plan.engine.compression_count > plan.before_count or compressed != messages
+        return None
+    return plan.engine.compression_count > plan.before_count or compressed != messages
+
+
+def _publish_compression(
+    agent: AIAgent,
+    plan: _CompressionPlan,
+    messages: list[dict[str, Any]],
+    compressed: list[dict[str, Any]],
+    changed: bool,
+    saved: bool,
+    refreshed_prompt: str | None,
+) -> tuple[list[dict[str, Any]], bool]:
     if changed:
-        if not _sync_session_messages(agent, compressed):
+        if not saved:
             plan.emit(
                 StreamEvent(
                     type=EventType.COMPRESSION_END,
@@ -453,7 +446,6 @@ def _finish_compression(
                 )
             )
             return messages, False
-        refreshed_prompt = agent._refresh_system_prompt_after_compression(system_message=plan.system_message)
         if refreshed_prompt:
             if compressed and compressed[0].get("role") == "system":
                 compressed[0] = {"role": "system", "content": refreshed_prompt}
@@ -478,6 +470,20 @@ def _finish_compression(
     return compressed, changed
 
 
+def _finish_compression(
+    agent: AIAgent,
+    plan: _CompressionPlan,
+    messages: list[dict[str, Any]],
+    compressed: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], bool]:
+    changed = _compression_change(agent, plan, messages, compressed)
+    if changed is None:
+        return messages, False
+    saved = not changed or _sync_session_messages(agent, compressed)
+    prompt = agent._refresh_system_prompt_after_compression(system_message=plan.system_message) if changed and saved else None
+    return _publish_compression(agent, plan, messages, compressed, changed, saved, prompt)
+
+
 def _perform_compression(
     agent: AIAgent,
     messages: list[dict[str, Any]],
@@ -494,6 +500,7 @@ def _prepare_wire_request(
     *,
     tools: list[dict[str, Any]] | None,
     provider_cfg: ProviderConfig,
+    prefix: TranscriptIndex | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any], bool, str]:
     """Build a clean, non-mutating wire payload with prompt-cache metadata."""
     ctx_len = agent.context_engine.context_length or get_model_context_length(
@@ -503,7 +510,7 @@ def _prepare_wire_request(
     )
     # Single structural clone when using default pass-through prepare_messages
     if type(agent.context_engine).prepare_messages is ContextEngine.prepare_messages:
-        wire_msgs = _wire_messages(messages)
+        wire_msgs = prefix.prepare(messages) if prefix else _wire_messages(messages)
     else:
         wire_msgs = [clone_message_for_send(m) for m in messages if isinstance(m, dict)]
         wire_msgs = agent.context_engine.prepare_messages(
@@ -767,21 +774,23 @@ def _finish_text(response: LLMResponse, text: str, *, merged: bool) -> dict[str,
     return row
 
 
-def _record_response(
-    agent: AIAgent,
-    response: LLMResponse,
-    total: dict[str, int],
-    state: dict[str, Any],
-    turn_id: str,
-    iteration: int,
-    emit: Callable[[StreamEvent], None],
-) -> None:
+def _account_response(agent: AIAgent, response: LLMResponse, total: dict[str, int]) -> dict[str, int]:
     delta = response.usage.to_dict()
     if not delta.get("total_tokens"):
         delta["total_tokens"] = delta.get("prompt_tokens", 0) + delta.get("completion_tokens", 0)
     _accumulate_usage(total, delta)
     agent._record_usage(delta)
-    _sync_session_usage(agent, delta)
+    return delta
+
+
+def _publish_usage(
+    agent: AIAgent,
+    delta: dict[str, int],
+    state: dict[str, Any],
+    turn_id: str,
+    iteration: int,
+    emit: Callable[[StreamEvent], None],
+) -> None:
     try:
         agent.context_engine.update_from_response(delta)
     except Exception:
@@ -796,6 +805,20 @@ def _record_response(
             data={"model": state["model"], "route_index": state["route_idx"]},
         )
     )
+
+
+def _record_response(
+    agent: AIAgent,
+    response: LLMResponse,
+    total: dict[str, int],
+    state: dict[str, Any],
+    turn_id: str,
+    iteration: int,
+    emit: Callable[[StreamEvent], None],
+) -> None:
+    delta = _account_response(agent, response, total)
+    _sync_session_usage(agent, delta)
+    _publish_usage(agent, delta, state, turn_id, iteration, emit)
 
 
 _GRACE_INSTRUCTION = (
@@ -817,12 +840,19 @@ class _AttemptEvents:
     emit: Callable[[StreamEvent], None]
     sent_delta: bool = False
     active: bool = True
+    _metadata: dict[str, Any] | None = field(default=None, init=False)
 
     def _send(self, kind: EventType, *, text: str | None = None, **data: Any) -> None:
         if not self.active or self.token.is_set() or self.agent._current_turn_id != self.turn_id:
             return
         if text:
             self.sent_delta = True
+            if self.agent._unobserved_deltas():
+                return
+        # StreamEvent detaches data on creation. Build the immutable parts
+        # only once per attempt, including when an observer edits its copy.
+        if self._metadata is None:
+            self._metadata = {"attempt_id": f"{self.turn_id}.{self.iteration}.{self.number}", "model": self.model}
         self.emit(
             StreamEvent(
                 type=kind,
@@ -830,7 +860,7 @@ class _AttemptEvents:
                 turn_id=self.turn_id,
                 iteration=self.iteration,
                 text=text,
-                data={"attempt_id": f"{self.turn_id}.{self.iteration}.{self.number}", "model": self.model, **data},
+                data={**self._metadata, **data} if data else self._metadata,
             )
         )
 
@@ -950,6 +980,7 @@ def _call_model_with_resilience(
                 messages + continuation if continuation else messages,
                 tools=tools,
                 provider_cfg=provider_cfg,
+                prefix=state.get("prefix"),
             )
 
             if state.get("grace_turn"):
@@ -1036,6 +1067,7 @@ def _call_model_with_resilience(
                     and overflow_recoveries < _MAX_OVERFLOW_RECOVERIES_PER_ITER
                 ):
                     overflow_recoveries += 1
+                    state.pop("prefix", None)
                     tighter = get_context_length_from_provider_error(raw_err, ctx_len)
                     if tighter is not None:
                         agent.context_engine.update_model(active_model, tighter)
@@ -1056,6 +1088,7 @@ def _call_model_with_resilience(
                 # 3. Role alternation / message format repair -> retry once
                 if classified.reason is FailoverReason.role_alternation and role_repairs < 1:
                     role_repairs += 1
+                    state.pop("prefix", None)
                     repair_message_sequence(messages)
                     continue
 
@@ -1102,6 +1135,7 @@ def _call_model_with_resilience(
                             },
                         )
                     )
+                    state.pop("prefix", None)
                     _activate_route(agent, next_cfg, fallback=True)
                     break
 
@@ -1145,6 +1179,7 @@ def run_turn_loop(
         iteration=0,
         interrupt_token=turn_token,
         metadata=run_meta,
+        execution_pools=agent.execution_pools,
     )
 
     turn_usage = _empty_usage_totals()
@@ -1160,18 +1195,7 @@ def run_turn_loop(
             system_prompt = agent._ensure_system_prompt(system_message=system_message)
 
             # 2. Load & normalize conversation history without mutating caller's input
-            if conversation_history is not None:
-                history = [copy.deepcopy(dict(m)) for m in conversation_history if isinstance(m, Mapping)]
-            else:
-                history = _snapshot_history(agent._history)
-
-            # Strip any stale/extra leading system messages and place session's byte-stable system prompt at index 0
-            non_system = [m for m in history if m.get("role") != "system"]
-            messages: list[dict[str, Any]] = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.extend(non_system)
-            repair_message_sequence(messages)
+            messages = load_history(agent, system_prompt, conversation_history, route_state, asynchronous=False)
 
             # 3. Pre-LLM hooks (veto or user-message context injection — never mutates system prompt)
             effective_user_msg, block_reason = _process_pre_llm_hooks(
@@ -1216,7 +1240,7 @@ def run_turn_loop(
             # 4. Append user message & persist (full sync when repair merges rows or history was overridden)
             user_row: dict[str, Any] = {"role": "user", "content": effective_user_msg}
             messages.append(user_row)
-            repairs_after_user = repair_message_sequence(messages)
+            repairs_after_user = 0 if "prefix" in route_state else repair_message_sequence(messages)
             if repairs_after_user > 0 or conversation_history is not None:
                 _sync_session_messages(agent, messages)
             else:
@@ -1335,10 +1359,11 @@ def run_turn_loop(
                 if not is_grace_turn and len(messages) > 2:
                     should_comp = False
                     try:
-                        should_comp = agent.context_engine.should_compress(messages=messages)
+                        should_comp = should_compress(agent, messages, route_state)
                     except Exception:
                         logger.debug("context_engine.should_compress failed", exc_info=True)
                     if should_comp:
+                        route_state.pop("prefix", None)
                         messages, compacted = _perform_compression(
                             agent,
                             messages,
@@ -1439,7 +1464,7 @@ def run_turn_loop(
                     assistant_msg = response.to_assistant_message()
                     # Ensure globally unique, non-empty tool_call IDs across all prior turns & sync provider blocks
                     raw_tcs = assistant_msg.get("tool_calls") or []
-                    prior_taken = _collect_prior_tool_call_ids(messages)
+                    prior_taken = prior_call_ids(messages, route_state)
                     unique_tcs = uniquify_tool_call_ids(raw_tcs, taken=prior_taken)
                     assistant_msg["tool_calls"] = unique_tcs
                     _sync_provider_block_tool_ids(assistant_msg, unique_tcs)
@@ -1605,7 +1630,7 @@ def run_turn_loop(
 
                 # Finalize turn
                 with agent._state_lock:
-                    agent._history = _snapshot_history(messages)
+                    commit_history(agent, messages, route_state, _snapshot_history)
 
                 try:
                     agent.context_engine.on_turn_complete(messages, usage=turn_usage)

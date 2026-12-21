@@ -91,6 +91,12 @@ flowchart TD
 
 同一会话内，已构建的提示词保持字节稳定。新发现的子目录规范附在工具结果中。`steer()` 排队的纠偏消息作为独立用户消息送入后续迭代。成功压缩时重新构建提示词并解析工具。显式调用 `reconfigure(refresh_prompt=True)` 清空这两项缓存，下一回合按新配置构建。缓存命中率取决于服务端和具体请求。
 
+### 长历史与协议转换
+
+默认上下文引擎在成功回合结束且历史达到 32 行时，为该实例保留[历史索引](../hermes_core/agent/_transcript.py)。下一轮先验证上一轮新增的消息，复用已验证的调用 ID、令牌估算和发送模板。模型仍收到完整请求，回调和调用方得到独立副本。索引随 Agent 释放，长会话会占用额外内存。外部历史覆盖、需要修复的序列、路由切换、压缩、配置和会话变更都会使已有索引失效。自定义上下文引擎走完整流程。
+
+[Rust 批处理](../rust/src/messages.rs)处理普通文本令牌估算、嵌套消息复制、Chat 纯文本投影和简单工具声明。含共享可变引用的历史快照、需要处理可空联合类型的声明等交回 Python。工具声明在每次请求时重新转换，索引不保存模型答案。
+
 ### 默认压缩器
 
 `DefaultContextEngine` 使用最近一次请求的输入量与当前消息估算值中的较大者。默认阈值为窗口的 75%，目标为 50%。例如两次请求分别使用 13000 和 13200 个输入令牌，累计用量为 26200，最后一次的实测输入量仍为 13200。对于 32000 的窗口，只有当前估算量或最近输入量达到 24000 才会触发常规阈值压缩。
@@ -122,11 +128,11 @@ flowchart TD
 
 | 机制 | 作用范围与限制 |
 | --- | --- |
-| `_turn_lock` | 单个 Agent 内的同步和异步回合、同步手动压缩、会话重置和热更新共用一把非重入锁。工具与回调内不要等待同实例的下一回合 |
+| `_turn_lock` | 单个 Agent 内的同步和异步回合、同步手动压缩、会话重置和热更新按到达顺序共用一把非重入锁。异步等待不占工作线程。工具与回调内不要等待同实例的下一回合 |
 | `_state_lock` | 实例内的状态锁，保护配置引用、客户端、待处理指令和活动子任务 |
 | `InterruptToken` | 每个回合挂接独立子令牌。父级中断向下传播，子任务超时触发自身令牌 |
-| `async_loop.py` | 等待 `LLMClient.acomplete` 和异步工具。内置同步模型与注册的同步工具可使用工作线程。同步存储、事件回调及未配置超时的同步钩子仍可能阻塞调用线程 |
-| `async_bridge.py` | 单个流按入队顺序交付事件。积压达到 1024 条时工作线程等待。事件循环内同步突发可暂时超过该水位 |
+| `async_loop.py` | 四种内置协议可直接等待异步 SDK。阻塞模型、工具、存储可指定[各自的线程池](./configuration.md#execution-pools)。同一回合按顺序等待每次持久化。事件回调及未配置超时的同步钩子仍可能阻塞事件循环 |
+| `async_bridge.py` | 单个流每次最多取出已到达的 64 条事件，逐条按序交付，不等待凑批。积压达到 1024 条时工作线程等待。事件循环内同步突发可暂时超过该水位。没有订阅者的默认 Agent 跳过文本和推理增量事件的构造 |
 
 实例回调、单次调用回调与 `astream()` 都能收到审批、澄清及子任务通知。通过 `turn_id` 和 `tool_call_id` 关联交互。事件总线传递通知，宿主通过相应处理器返回决定。
 
@@ -152,6 +158,9 @@ flowchart TD
 | 客户端协议终态、工具参数与原生回放 | [test_provider_regressions.py](../tests/test_provider_regressions.py) |
 | SQLite 版本冲突与增量更新 | [test_store_consistency.py](../tests/test_store_consistency.py) |
 | 工具执行与 MCP 生命周期 | [test_tool_regressions.py](../tests/test_tool_regressions.py) 和 [test_mcp_lifecycle.py](../tests/test_mcp_lifecycle.py) |
+| 四种协议的异步传输、预热与中断 | [test_native_async_providers.py](../tests/test_native_async_providers.py) |
+| 回合排队、线程池隔离与取消后的写入顺序 | [test_execution_pools.py](../tests/test_execution_pools.py) |
+| 长会话索引、协议转换和消息副本 | [test_transcript_index.py](../tests/test_transcript_index.py) |
 | 原生扩展与 Python 回退的一致性 | [test_native_parity.py](../tests/test_native_parity.py) |
 
 ```bash

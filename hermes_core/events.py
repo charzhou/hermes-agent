@@ -54,8 +54,8 @@ class StreamEvent:
     error: str | None = None
 
     def __post_init__(self) -> None:
-        event_type = self.type if isinstance(self.type, EventType) else EventType(str(self.type))
-        object.__setattr__(self, "type", event_type)
+        if not isinstance(self.type, EventType):
+            object.__setattr__(self, "type", EventType(str(self.type)))
         object.__setattr__(self, "data", dict(self.data) if self.data else {})
         if self.usage is not None:
             object.__setattr__(self, "usage", dict(self.usage))

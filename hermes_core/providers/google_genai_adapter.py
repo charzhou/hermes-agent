@@ -4,9 +4,8 @@ Targets the official ``google-genai`` Python SDK (``from google import genai``)
 with full enterprise LLM gateway support:
 - Lazy ``google-genai`` import for fast startup and zero import-time side effects,
   raising a clear ``ImportError`` if the bundled ``google-genai`` package is unavailable.
-- Strict ZERO ambient environment reads: always passes explicit ``vertexai=False``
-  and explicit non-empty ``api_key`` (never ``None`` so ``genai.Client`` cannot read
-  ``GOOGLE_API_KEY``/``GEMINI_API_KEY`` or invoke ADC). When an enterprise gateway
+- Always supplies ``vertexai=False``, an explicit endpoint and non-empty API key
+  so the SDK cannot select ambient credentials or endpoints. When an enterprise gateway
   authenticates solely via custom ``default_headers`` with no ``api_key``, injects
   an ``httpx`` request hook stripping the sentinel ``x-goog-api-key`` header.
 - Full enterprise gateway routing via ``types.HttpOptions`` (``base_url``,
@@ -39,19 +38,18 @@ import copy
 import json
 import logging
 import re
-import threading
-import time
-from typing import Any, Callable
+from contextvars import ContextVar
+from typing import Any
 
+from hermes_core.providers._transport import Request, SDKClient, Stream, _aclose, sdk_headers, strip_sentinel
 from hermes_core.providers.base import (
     EmptyStreamError,
     InvalidProviderResponseError,
-    LLMClient,
     LLMResponse,
     StreamCallbacks,
-    StreamStallError,
     ToolCall,
     UsageInfo,
+    _wire_schema,
     build_httpx_client,
     coerce_tool_name,
     complete_tool_arguments,
@@ -59,17 +57,13 @@ from hermes_core.providers.base import (
     normalize_finish_reason,
     normalize_reasoning_config,
     repair_tool_call_arguments_with_flag,
-    resolve_callbacks,
-    restore_tool_names,
     safe_invoke,
     sanitize_structure_surrogates,
     sanitize_surrogates,
-    strip_nullable_unions,
     tool_history_for_request,
-    tool_name_aliases,
 )
 from hermes_core.providers.metadata import get_model_max_output_tokens
-from hermes_core.runtime.timeouts import resolve_stream_stale_timeout
+from hermes_core.runtime.ssl_verify import resolve_httpx_verify
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +238,7 @@ def convert_tools_to_google_genai(tools: list[dict[str, Any]] | None) -> list[di
             "description": sanitize_surrogates(desc) or name,
         }
         if isinstance(params, dict):
-            collapsed = sanitize_structure_surrogates(strip_nullable_unions(params, keep_nullable_hint=True))
+            collapsed = _wire_schema(params, keep_nullable_hint=True)
             sanitized = _sanitize_gemini_schema_node(collapsed, root=collapsed, path=f"{raw_name}.parameters")
             if isinstance(sanitized, dict) and sanitized.get("properties"):
                 sanitized.setdefault("type", "object")
@@ -739,6 +733,25 @@ def _materialize_sdk_config(
 # ── SDK Client Builder (Zero Ambient Env) ───────────────────────────────────
 
 
+# The SDK opens an HTTP response *before* returning its layered async generators.
+# Closing an unstarted generator skips its finally clause. Retain a handle only
+# within the originating request, even on a shared HTTP client.
+_STREAM_RESPONSES: ContextVar[tuple[Any, ...] | None] = ContextVar("gemini_stream_responses", default=None)
+
+
+async def _track_stream_response(response: Any) -> None:
+    current = _STREAM_RESPONSES.get()
+    if current is None:
+        return
+    request = response.request
+    # HTTPX propagates request extensions across redirects, even when the
+    # gateway rewrites the stream endpoint to a different path.
+    if request.url.path.endswith(":streamGenerateContent") or request.extensions.get("hermes_gemini_stream"):
+        if response.has_redirect_location:
+            request.extensions["hermes_gemini_stream"] = True
+        _STREAM_RESPONSES.set((*current, response))
+
+
 def build_google_genai_client(
     *,
     api_key: str | None = None,
@@ -750,65 +763,48 @@ def build_google_genai_client(
     ca_bundle: str | None = None,
     client_cert: str | tuple[str, str] | None = None,
     http_client: Any = None,
+    _async: bool = False,
 ) -> tuple[Any, Any]:
-    """Construct a zero-env ``google.genai.Client`` and its owned ``httpx.Client``.
+    """Construct a Gemini SDK client with explicit HTTP settings.
 
-    ALWAYS passes ``vertexai=False`` and a non-empty ``api_key`` so the SDK never
-    reads ``GOOGLE_API_KEY`` / ``GEMINI_API_KEY`` from ``os.environ`` or invokes ADC.
     When ``api_key`` is omitted (enterprise gateway authenticating purely via
     ``default_headers``), installs a request hook stripping the sentinel
     ``x-goog-api-key`` header before wire dispatch.
     """
     genai, types_mod = require_google_genai_sdk()
-    expected_url = (base_url or GOOGLE_GENAI_DEFAULT_BASE_URL).strip()
+    expected_url = (base_url or "").strip() or GOOGLE_GENAI_DEFAULT_BASE_URL
     using_sentinel = not (isinstance(api_key, str) and api_key.strip())
     effective_key = _GATEWAY_AUTH_SENTINEL if using_sentinel else api_key.strip()
 
     owned_http: Any = None
     if http_client is None:
-        hooks: dict[str, list[Callable[..., Any]]] = {}
-        if using_sentinel:
-            def _strip_sentinel_api_key(request: Any) -> None:
-                if request.headers.get("x-goog-api-key") == _GATEWAY_AUTH_SENTINEL:
-                    del request.headers["x-goog-api-key"]
-
-            setattr(_strip_sentinel_api_key, "_hermes_strip_google_sentinel", True)
-            hooks["request"] = [_strip_sentinel_api_key]
-
-        owned_http = build_httpx_client(
-            timeout=timeout,
-            ssl_verify=ssl_verify,
-            ca_bundle=ca_bundle,
-            client_cert=client_cert,
-            expected_base_url=expected_url,
-            event_hooks=hooks or None,
+        http_client = owned_http = build_httpx_client(
+            timeout=timeout, ssl_verify=ssl_verify, ca_bundle=ca_bundle,
+            client_cert=client_cert, expected_base_url=expected_url, _async=_async,
         )
-        http_client = owned_http
-    elif using_sentinel:
-        existing_hooks = getattr(http_client, "event_hooks", None)
-        if isinstance(existing_hooks, dict):
-            req_hooks = existing_hooks.setdefault("request", [])
-            if not any(getattr(fn, "_hermes_strip_google_sentinel", False) for fn in req_hooks):
-                def _strip_provided_sentinel(request: Any) -> None:
-                    if request.headers.get("x-goog-api-key") == _GATEWAY_AUTH_SENTINEL:
-                        del request.headers["x-goog-api-key"]
+    if using_sentinel:
+        strip_sentinel(http_client, "x-goog-api-key", _GATEWAY_AUTH_SENTINEL, asynchronous=_async)
 
-                setattr(_strip_provided_sentinel, "_hermes_strip_google_sentinel", True)
-                req_hooks.append(_strip_provided_sentinel)
-
+    # Gemini initializes the opposite transport and WebSocket TLS settings
+    # even when our requests exclusively use the supplied HTTPX client.
+    context = resolve_httpx_verify()
     http_opts_kwargs: dict[str, Any] = {
-        "httpx_client": http_client,
+        ("httpx_async_client" if _async else "httpx_client"): http_client,
+        "client_args": {"trust_env": False, "verify": context},
+        "async_client_args": {"trust_env": False, "verify": context, "ssl": context},
+        # Pin the destination even when using a host's own HTTP transport.
+        "base_url": expected_url,
         # google-genai HttpOptions.timeout is in milliseconds (int)
         "timeout": max(1000, int(timeout * 1000)),
     }
-    if base_url and base_url.strip():
-        http_opts_kwargs["base_url"] = base_url.strip()
     if api_version and api_version.strip():
         http_opts_kwargs["api_version"] = api_version.strip()
     if default_headers:
-        http_opts_kwargs["headers"] = dict(default_headers)
+        http_opts_kwargs["headers"] = sdk_headers(default_headers)
 
     http_options = types_mod.HttpOptions(**http_opts_kwargs)
+    if _async and getattr(http_options, "httpx_async_client", None) is not http_client:
+        raise RuntimeError("Installed google-genai cannot honor the supplied async HTTP transport")
     client = genai.Client(
         vertexai=False,
         api_key=effective_key,
@@ -975,22 +971,7 @@ def _merge_stream_replay_part(replay_parts: list[dict[str, Any]], rep: dict[str,
         replay_parts.append(rep)
 
 
-def stream_google_genai_with_callbacks(
-    client: Any,
-    *,
-    model: str,
-    contents: Any,
-    config: Any,
-    callbacks: StreamCallbacks,
-    stale_timeout: float = 180.0,
-) -> LLMResponse:
-    """Execute ``client.models.generate_content_stream(...)`` with delta callbacks and guards."""
-    raw_stream = client.models.generate_content_stream(
-        model=model,
-        contents=contents,
-        config=config,
-    )
-
+def _google_stream(callbacks: StreamCallbacks, model: str, stale_timeout: float) -> Stream:
     text_parts: list[str] = []
     thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []
@@ -1008,103 +989,108 @@ def stream_google_genai_with_callbacks(
             saw_first_delta = True
             safe_invoke(callbacks.on_first_delta)
 
-    last_event_at = time.monotonic()
-    try:
-        for chunk in raw_stream:
-            now = time.monotonic()
-            if stale_timeout > 0 and (now - last_event_at) > stale_timeout:
-                raise StreamStallError(
-                    f"Google GenAI stream stalled for {now - last_event_at:.1f}s (limit {stale_timeout:.0f}s)"
-                )
-            last_event_at = now
-            saw_any_chunk = True
+    def feed(chunk: Any) -> None:
+        nonlocal usage, raw_finish, resp_model, resp_id, saw_any_chunk
+        saw_any_chunk = True
+        c_model = _read_field(chunk, "model_version") or _read_field(chunk, "model")
+        if c_model:
+            resp_model = str(c_model)
+        c_id = _read_field(chunk, "response_id") or _read_field(chunk, "id")
+        if c_id and not resp_id:
+            resp_id = str(c_id)
+        c_usage = _read_field(chunk, "usage_metadata")
+        if c_usage is not None:
+            usage = UsageInfo.from_google_genai(c_usage)
 
-            if callbacks.is_interrupted is not None and callbacks.is_interrupted():
-                break
+        candidates = _read_field(chunk, "candidates") or []
+        if not candidates:
+            raw_finish = _google_block_reason(chunk) or raw_finish
+            return
+        cand = candidates[0]
+        fr = _read_field(cand, "finish_reason")
+        if fr is not None:
+            raw_finish = fr
+        content_obj = _read_field(cand, "content")
+        parts = _read_field(content_obj, "parts") or []
+        for part in parts:
+            t_txt, th_txt, tc, rep = _extract_part_fields(part, call_index=len(tool_calls))
+            if th_txt:
+                _emit_first()
+                thinking_parts.append(th_txt)
+                safe_invoke(callbacks.on_thinking_delta, th_txt)
+            if t_txt:
+                _emit_first()
+                text_parts.append(t_txt)
+                safe_invoke(callbacks.on_text_delta, t_txt)
+            if tc is not None:
+                _emit_first()
+                tool_calls.append(tc)
+                safe_invoke(callbacks.on_tool_call_start, tc.name)
+            if rep is not None:
+                _merge_stream_replay_part(replay_parts, rep)
 
-            c_model = _read_field(chunk, "model_version") or _read_field(chunk, "model")
-            if c_model:
-                resp_model = str(c_model)
-            c_id = _read_field(chunk, "response_id") or _read_field(chunk, "id")
-            if c_id and not resp_id:
-                resp_id = str(c_id)
-            c_usage = _read_field(chunk, "usage_metadata")
-            if c_usage is not None:
-                usage = UsageInfo.from_google_genai(c_usage)
+    def finish(was_interrupted: bool) -> LLMResponse:
+        if not saw_any_chunk and not was_interrupted:
+            raise EmptyStreamError("Google GenAI stream returned zero chunks")
 
-            candidates = _read_field(chunk, "candidates") or []
-            if not candidates:
-                raw_finish = _google_block_reason(chunk) or raw_finish
-                continue
-            cand = candidates[0]
-            fr = _read_field(cand, "finish_reason")
-            if fr is not None:
-                raw_finish = fr
-            content_obj = _read_field(cand, "content")
-            parts = _read_field(content_obj, "parts") or []
-            for part in parts:
-                t_txt, th_txt, tc, rep = _extract_part_fields(part, call_index=len(tool_calls))
-                if th_txt:
-                    _emit_first()
-                    thinking_parts.append(th_txt)
-                    safe_invoke(callbacks.on_thinking_delta, th_txt)
-                if t_txt:
-                    _emit_first()
-                    text_parts.append(t_txt)
-                    safe_invoke(callbacks.on_text_delta, t_txt)
-                if tc is not None:
-                    _emit_first()
-                    tool_calls.append(tc)
-                    safe_invoke(callbacks.on_tool_call_start, tc.name)
-                if rep is not None:
-                    _merge_stream_replay_part(replay_parts, rep)
-    finally:
-        close_fn = getattr(raw_stream, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
+        content_text = "".join(text_parts) if text_parts else None
+        reasoning_text = "".join(thinking_parts) if thinking_parts else None
+        if not was_interrupted and _google_reason_name(raw_finish) in ("", "FINISH_REASON_UNSPECIFIED"):
+            raise EmptyStreamError("Google GenAI stream closed without a finish reason")
+        if was_interrupted:
+            tool_calls.clear()
+        finish_reason = _normalize_google_finish_reason(raw_finish, has_tool_calls=bool(tool_calls))
+        if finish_reason == "stop" and not content_text and not reasoning_text and not was_interrupted:
+            raise EmptyStreamError("Google GenAI stream closed with no content or tool calls")
 
-    was_interrupted = bool(callbacks.is_interrupted and callbacks.is_interrupted())
-    if not saw_any_chunk and not was_interrupted:
-        raise EmptyStreamError("Google GenAI stream returned zero chunks")
+        provider_data: dict[str, Any] = {"google_finish_reason": _google_reason_name(raw_finish)} if raw_finish else {}
+        if replay_parts:
+            for part in replay_parts:
+                if isinstance(text_chunks := part.get("text"), list):
+                    part["text"] = "".join(text_chunks)
+            provider_data["google_content_parts"] = replay_parts
+        if reasoning_text:
+            provider_data["reasoning_content"] = reasoning_text
 
-    content_text = "".join(text_parts) if text_parts else None
-    reasoning_text = "".join(thinking_parts) if thinking_parts else None
-    if not was_interrupted and _google_reason_name(raw_finish) in ("", "FINISH_REASON_UNSPECIFIED"):
-        raise EmptyStreamError("Google GenAI stream closed without a finish reason")
-    if was_interrupted:
-        tool_calls.clear()
-    finish_reason = _normalize_google_finish_reason(raw_finish, has_tool_calls=bool(tool_calls))
-    if finish_reason == "stop" and not content_text and not reasoning_text and not was_interrupted:
-        raise EmptyStreamError("Google GenAI stream closed with no content or tool calls")
+        return LLMResponse(
+            content=content_text,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            reasoning=reasoning_text,
+            usage=usage,
+            model=resp_model,
+            response_id=resp_id,
+            provider_data=provider_data,
+        )
 
-    provider_data: dict[str, Any] = {"google_finish_reason": _google_reason_name(raw_finish)} if raw_finish else {}
-    if replay_parts:
-        for part in replay_parts:
-            if isinstance(text_chunks := part.get("text"), list):
-                part["text"] = "".join(text_chunks)
-        provider_data["google_content_parts"] = replay_parts
-    if reasoning_text:
-        provider_data["reasoning_content"] = reasoning_text
+    return Stream("Google GenAI", callbacks, stale_timeout, feed, finish)
 
-    return LLMResponse(
-        content=content_text,
-        tool_calls=tool_calls,
-        finish_reason=finish_reason,
-        reasoning=reasoning_text,
-        usage=usage,
-        model=resp_model,
-        response_id=resp_id,
-        provider_data=provider_data,
-    )
+
+def _google_request(
+    client: Any, *, model: str, contents: Any, config: Any,
+    callbacks: StreamCallbacks, stale_timeout: float, stream: bool,
+) -> Request:
+    kwargs = {"model": model, "contents": contents, "config": config}
+    create = client.models.generate_content_stream if stream else client.models.generate_content
+    parser = _google_stream(callbacks, model, stale_timeout) if stream else None
+    return Request(create, kwargs, lambda raw: normalize_google_genai_response(raw, model=model), parser)
+
+
+def stream_google_genai_with_callbacks(
+    client: Any, *, model: str, contents: Any, config: Any,
+    callbacks: StreamCallbacks, stale_timeout: float = 180.0,
+) -> LLMResponse:
+    """Execute a streaming Google GenAI request with delta callbacks and guards."""
+    return _google_request(
+        client, model=model, contents=contents, config=config, callbacks=callbacks,
+        stale_timeout=stale_timeout, stream=True,
+    ).send()
 
 
 # ── Unified GoogleGenAIClient ───────────────────────────────────────────────
 
 
-class GoogleGenAIClient(LLMClient):
+class GoogleGenAIClient(SDKClient):
     """Enterprise Google GenAI SDK client implementing :class:`LLMClient`."""
 
     def __init__(
@@ -1128,6 +1114,8 @@ class GoogleGenAIClient(LLMClient):
         client_cert: str | tuple[str, str] | None = None,
         sdk_client: Any = None,
         http_client: Any = None,
+        async_sdk_client: Any = None,
+        async_http_client: Any = None,
     ) -> None:
         self._model = model
         self._api_key = api_key
@@ -1145,10 +1133,7 @@ class GoogleGenAIClient(LLMClient):
         self._ssl_verify = ssl_verify
         self._ca_bundle = ca_bundle
         self._client_cert = client_cert
-        self._sdk_client = sdk_client
-        self._provided_http_client = http_client
-        self._owned_http_client: Any = None
-        self._lock = threading.Lock()
+        super().__init__(sdk_client, http_client, async_sdk_client, async_http_client)
 
     @property
     def provider_name(self) -> str:
@@ -1162,24 +1147,34 @@ class GoogleGenAIClient(LLMClient):
     def api_mode(self) -> str:
         return "google_genai"
 
-    def _get_sdk_client(self) -> Any:
-        with self._lock:
-            if self._sdk_client is not None:
-                return self._sdk_client
-            client, owned_http = build_google_genai_client(
-                api_key=self._api_key,
-                base_url=self._base_url,
-                api_version=self._api_version,
-                default_headers=self._default_headers,
-                timeout=self._request_timeout,
-                ssl_verify=self._ssl_verify,
-                ca_bundle=self._ca_bundle,
-                client_cert=self._client_cert,
-                http_client=self._provided_http_client,
-            )
-            self._sdk_client = client
-            self._owned_http_client = owned_http
-            return client
+    def _endpoint(self) -> str:
+        return (self._base_url or "").strip() or GOOGLE_GENAI_DEFAULT_BASE_URL
+
+    def _make_sdk(self, http_client: Any, *, asynchronous: bool) -> Any:
+        client, _ = build_google_genai_client(
+            api_key=self._api_key, base_url=self._base_url, api_version=self._api_version,
+            default_headers=self._default_headers, timeout=self._request_timeout,
+            ssl_verify=self._ssl_verify, ca_bundle=self._ca_bundle, client_cert=self._client_cert,
+            http_client=http_client, _async=asynchronous,
+        )
+        if asynchronous:
+            hooks = http_client.event_hooks.setdefault("response", [])
+            if _track_stream_response not in hooks:
+                hooks.append(_track_stream_response)
+        return client
+
+    async def _acomplete_request(self, messages: list[dict[str, Any]], **options: Any) -> LLMResponse:
+        if not options["stream"] or self._provided_async_sdk is not None:
+            return await super()._acomplete_request(messages, **options)
+        scope = _STREAM_RESPONSES.set(())
+        try:
+            return await super()._acomplete_request(messages, **options)
+        finally:
+            responses = _STREAM_RESPONSES.get()
+            _STREAM_RESPONSES.reset(scope)
+            for response in responses or ():
+                if not response.is_closed:
+                    await _aclose(response)
 
     def build_request_payload(
         self,
@@ -1240,8 +1235,8 @@ class GoogleGenAIClient(LLMClient):
 
         per_req_http: dict[str, Any] = {}
         if extra_headers:
-            merged_hdrs = dict(self._default_headers)
-            merged_hdrs.update(extra_headers)
+            merged_hdrs = sdk_headers(self._default_headers)
+            merged_hdrs.update(sdk_headers(extra_headers))
             per_req_http["headers"] = merged_hdrs
         if timeout is not None:
             per_req_http["timeout"] = max(1000, int(float(timeout) * 1000))
@@ -1256,123 +1251,25 @@ class GoogleGenAIClient(LLMClient):
 
         return target_model, contents, config_dict
 
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | dict[str, Any] | None = None,
-        model: str | None = None,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-        stop: list[str] | None = None,
-        reasoning: dict[str, Any] | str | None = None,
-        reasoning_effort: str | None = None,
-        service_tier: str | None = None,
-        stream: bool = True,
-        on_text_delta: Callable[[str], None] | None = None,
-        on_thinking_delta: Callable[[str], None] | None = None,
-        on_tool_call_start: Callable[[str], None] | None = None,
-        on_first_delta: Callable[[], None] | None = None,
-        is_interrupted: Callable[[], bool] | None = None,
-        callbacks: StreamCallbacks | None = None,
-        prompt_cache: bool = True,
-        cache_ttl: str = "5m",
-        static_system_prefix: str | None = None,
-        session_id: str | None = None,
-        extra_headers: dict[str, str] | None = None,
-        extra_body: dict[str, Any] | None = None,
-        timeout: float | None = None,
-        stream_stale_timeout: float | None = None,
-    ) -> LLMResponse:
-        del service_tier, prompt_cache, cache_ttl, static_system_prefix, session_id
-        aliases = tool_name_aliases(tools)
-        target_model, contents_dicts, config_dict = self.build_request_payload(
-            messages,
-            tools=tools,
-            tool_choice=tool_choice,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop,
-            reasoning=reasoning,
-            reasoning_effort=reasoning_effort,
-            extra_headers=extra_headers,
-            extra_body=extra_body,
-            timeout=timeout,
-        )
-        resolved_cb = resolve_callbacks(
-            callbacks,
-            on_text_delta=on_text_delta,
-            on_thinking_delta=on_thinking_delta,
-            on_tool_call_start=on_tool_call_start,
-            on_first_delta=on_first_delta,
-            is_interrupted=is_interrupted,
-            tool_aliases=aliases,
-        )
-
-        client = self._get_sdk_client()
-        # Materialize google.genai.types objects when SDK is installed (when a mock
-        # sdk_client is injected in tests without google-genai installed, pass dicts).
+    def _prepare(
+        self, client: Any, messages: list[dict[str, Any]], callbacks: StreamCallbacks,
+        stale: float, configured_timeout: float, *, stream: bool, service_tier: str | None,
+        prompt_cache: bool, cache_ttl: str, static_system_prefix: str | None, session_id: str | None,
+        **options: Any,
+    ) -> Request:
+        model, contents, config = self.build_request_payload(messages, **options)
         try:
             _, types_mod = require_google_genai_sdk()
         except ImportError:
-            if self._sdk_client is None:
+            if self._sdk_client is None and self._provided_async_sdk is None:
                 raise
-            sdk_contents: Any = contents_dicts
-            sdk_config: Any = config_dict
         else:
-            sdk_contents = _materialize_sdk_contents(contents_dicts, types_mod)
-            sdk_config = _materialize_sdk_config(config_dict, types_mod)
-
-        if stream:
-            eff_effort = reasoning_effort or (
-                reasoning.get("effort")
-                if isinstance(reasoning, dict)
-                else (reasoning if isinstance(reasoning, str) else self._reasoning_effort)
-            )
-            eff_stale = resolve_stream_stale_timeout(
-                target_model,
-                stream_stale_timeout if stream_stale_timeout is not None else self._stream_stale_timeout,
-                reasoning_effort=eff_effort,
-            )
-            result = stream_google_genai_with_callbacks(
-                client,
-                model=target_model,
-                contents=sdk_contents,
-                config=sdk_config,
-                callbacks=resolved_cb,
-                stale_timeout=eff_stale,
-            )
-            return restore_tool_names(result, aliases)
-
-        resp = client.models.generate_content(
-            model=target_model,
-            contents=sdk_contents,
-            config=sdk_config,
+            contents = _materialize_sdk_contents(contents, types_mod)
+            config = _materialize_sdk_config(config, types_mod)
+        return _google_request(
+            client, model=model, contents=contents, config=config, callbacks=callbacks,
+            stale_timeout=stale, stream=stream,
         )
-        return restore_tool_names(normalize_google_genai_response(resp, model=target_model), aliases)
-
-    def close(self) -> None:
-        with self._lock:
-            sdk_client = self._sdk_client
-            owned_http = self._owned_http_client
-            self._sdk_client = None
-            self._owned_http_client = None
-        if sdk_client is not None:
-            close_fn = getattr(sdk_client, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-        if owned_http is not None:
-            try:
-                owned_http.close()
-            except Exception:
-                pass
 
 
 __all__ = [

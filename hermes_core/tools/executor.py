@@ -1608,6 +1608,7 @@ class ToolExecutor:
                     ),
                     entry.execution_timeout,
                     native_async=inspect.iscoroutinefunction(target_handler),
+                    tool=True,
                 )
             output = self._finalize_output(
                 resolved_res,

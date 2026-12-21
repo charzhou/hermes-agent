@@ -19,6 +19,8 @@ from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from typing import Any, TypeVar
 
+from hermes_core.runtime.execution import run_blocking
+
 __all__ = [
     "aresolve_maybe_awaitable",
     "consume_detached_task_result",
@@ -202,7 +204,9 @@ def call_with_timeout(callback: Callable[[], Any], timeout: float | None) -> Any
     return value
 
 
-async def acall_with_timeout(callback: Callable[[], Any], timeout: float | None, *, native_async: bool = False) -> Any:
+async def acall_with_timeout(
+    callback: Callable[[], Any], timeout: float | None, *, native_async: bool = False, tool: bool = False,
+) -> Any:
     """Offload sync work and resolve any resulting coroutine on the caller's event loop."""
     if timeout is not None and not timeout > 0:
         raise TimeoutError("Callback deadline expired")
@@ -210,13 +214,13 @@ async def acall_with_timeout(callback: Callable[[], Any], timeout: float | None,
         if native_async:
             raw = callback()
         else:
-            # Untimed calls share the event loop's bounded default executor. A timed
+            # Untimed tools can use a dedicated executor. A timed
             # call must not block loop shutdown if a host callback never returns.
             pending = _timed_worker(callback) if timeout is not None else None
             worker = (
                 asyncio.wrap_future(pending)
                 if pending is not None
-                else asyncio.create_task(asyncio.to_thread(callback))
+                else asyncio.create_task(run_blocking("tools", callback) if tool else asyncio.to_thread(callback))
             )
             try:
                 raw = await asyncio.shield(worker)

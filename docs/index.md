@@ -10,6 +10,7 @@
 | 做桌面端或 IDE 插件 | [宿主生命周期与流式界面](./enterprise-harness-guide.md) → [审批与工作区](./security-and-approval.md) → [会话、记忆与技能](./persistence-skills-curator.md) |
 | 同一台设备启动多个进程 | [本地 SQLite 的宿主协调](./local-sqlite-workers.md) → [文件工具与注册表](./tools-and-mcp.md) → [后台进程的清理](./subagents-and-terminals.md) |
 | 接入云端 Worker | [租户与会话池](./enterprise-harness-guide.md) → [外部服务部署设计](./enterprise-deployment-blueprint.md) → [委托与终端后端](./subagents-and-terminals.md) |
+| 排查响应变慢 | [本机基准与对照数据](../benchmarks/README.md) → [预热与连接复用](./providers.md#async-clients) → [线程池配置](./configuration.md#execution-pools) |
 | 开发或移植功能 | [架构不变量](./architecture.md) → [main 源码和测试对照](./main-tracking.md#mapping) → [API 参考](./api-reference.md) → [开发验证](../AGENTS.md) |
 
 ## SDK 手册
@@ -41,5 +42,6 @@
 - **多个流同时输出时如何区分会话**，运行 [async_enterprise_harness.py](../examples/async_enterprise_harness.py)。
 - **想看审批、技能蒸馏与热更新如何配合**，运行 [local_office_harness.py](../examples/local_office_harness.py)。
 - **想看交互与定时任务共用存储**，运行 [cloud_multitenant_harness.py](../examples/cloud_multitenant_harness.py)。示例中的 K8s 后端是模拟实现。
+- **按会话分配 Worker 并恢复 SQLite 记录**，运行 [local_worker_pool.py](../examples/local_worker_pool.py)。
 
-四个脚本默认使用离线模型。在仓库根目录完成[环境初始化](./quickstart.md)后，用 `uv run --frozen python examples/basic_harness.py` 运行，替换文件名即可切换场景。
+这些脚本默认使用离线模型。在仓库根目录完成[环境初始化](./quickstart.md)后，用 `uv run --frozen python examples/basic_harness.py` 运行，替换文件名即可切换场景。

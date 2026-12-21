@@ -222,7 +222,12 @@ def estimate_tokens_rough(text: str) -> int:
     if s.isascii():
         return (len(s) + 3) // CHARS_PER_TOKEN
     if _NATIVE is not None:
-        return int(_NATIVE.estimate_tokens_rough_fast(s))
+        try:
+            return int(_NATIVE.estimate_tokens_rough_fast(s))
+        except UnicodeEncodeError:
+            # A lone UTF-16 surrogate cannot be borrowed as Rust &str.
+            # Match the Python estimator's byte-replacement policy below.
+            pass
     stripped = _CJK_DENSE_RE.sub("", s)
     return (len(s) - len(stripped)) + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
 
@@ -268,10 +273,20 @@ def _estimate_message_tokens(msg: Any, image_token_cost: int) -> int:
     return estimate_tokens_rough(str(shadow)) + image_count * image_token_cost
 
 
+def _estimate_text_batch(messages: Sequence[dict[str, Any]]) -> int | None:
+    if _NATIVE is not None and type(messages) is list and len(messages) >= 8:
+        batch = getattr(_NATIVE, "estimate_text_batch", None)
+        if batch is not None:
+            return batch(messages)
+    return None
+
+
 def estimate_messages_tokens_rough(messages: Sequence[dict[str, Any]], *, image_token_cost: int = DEFAULT_IMAGE_TOKEN_COST, charge_stale_thinking: bool = True) -> int:
     """Rough token estimate for a conversation message list."""
     if not messages:
         return 0
+    if (tokens := _estimate_text_batch(messages)) is not None:
+        return tokens
     effective: Sequence[dict[str, Any]] = messages
     if not charge_stale_thinking:
         newest = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict) and messages[i].get("role") == "assistant"), -1)

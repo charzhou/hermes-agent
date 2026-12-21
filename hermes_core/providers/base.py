@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from hermes_core._accel import NATIVE as _NATIVE
+
 logger = logging.getLogger(__name__)
 
 
@@ -490,10 +492,7 @@ class LLMClient(ABC):
         method to avoid thread-pool hops; the default bridges :meth:`complete`
         via ``asyncio.to_thread`` so all synchronous clients work transparently.
         """
-        import asyncio
-
-        return await asyncio.to_thread(
-            self.complete,
+        return await self._acomplete_request(
             messages,
             tools=tools,
             tool_choice=tool_choice,
@@ -522,12 +521,23 @@ class LLMClient(ABC):
             stream_stale_timeout=stream_stale_timeout,
         )
 
+    async def _acomplete_request(self, messages: list[dict[str, Any]], **options: Any) -> LLMResponse:
+        from hermes_core.runtime.execution import run_blocking
+
+        return await run_blocking("model", self.complete, messages, **options)
+
     def close(self) -> None:
         """Release underlying HTTP or SDK client resources."""
 
     async def aclose(self) -> None:
         """Async counterpart to :meth:`close`."""
         self.close()
+
+    async def __aenter__(self) -> LLMClient:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self.aclose()
 
     def __enter__(self) -> LLMClient:
         return self
@@ -680,6 +690,15 @@ def restore_tool_names(response: LLMResponse, aliases: dict[str, str]) -> LLMRes
 
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_chat_batch(messages: Any) -> list[dict[str, str]] | None:
+    """Detach plain UTF-8 text rows. Richer requests use their normal transformations."""
+    if _NATIVE is not None and type(messages) is list and len(messages) >= 8:
+        batch = getattr(_NATIVE, "clean_chat_batch", None)
+        if batch is not None:
+            return batch(messages)
+    return None
 
 
 def sanitize_surrogates(text: str) -> str:
@@ -971,6 +990,21 @@ def _is_null_branch(item: Any) -> bool:
     return isinstance(item, dict) and item.get("type") == "null"
 
 
+def _copy_clean_schema(schema: Any) -> dict[str, Any] | None:
+    if _NATIVE is not None and type(schema) is dict:
+        fast = getattr(_NATIVE, "copy_clean_schema", None)
+        if fast is not None:
+            return fast(schema)
+    return None
+
+
+def _wire_schema(schema: Any, *, keep_nullable_hint: bool = False) -> Any:
+    """Fuse detachment, nullable-union detection and Unicode checks for plain schemas."""
+    if (clean := _copy_clean_schema(schema)) is not None:
+        return clean
+    return sanitize_structure_surrogates(strip_nullable_unions(schema, keep_nullable_hint=keep_nullable_hint))
+
+
 def strip_nullable_unions(schema: Any, *, keep_nullable_hint: bool = False) -> Any:
     """Collapse ``anyOf``/``oneOf`` nullable unions to the single non-null branch."""
 
@@ -1088,8 +1122,9 @@ def build_httpx_client(
     auth: Any = None,
     event_hooks: dict[str, list[Callable[..., Any]]] | None = None,
     follow_redirects: bool = True,
+    _async: bool = False,
 ) -> Any:
-    """Create a per-client ``httpx.Client`` with enterprise TLS and same-origin redirect guards."""
+    """Create a per-client HTTP transport with enterprise TLS and same-origin redirect guards."""
     import httpx
 
     from hermes_core.runtime.ssl_verify import resolve_httpx_verify
@@ -1108,6 +1143,7 @@ def build_httpx_client(
 
     kwargs: dict[str, Any] = {
         "verify": verify,
+        "trust_env": False,
         "timeout": httpx.Timeout(timeout, connect=min(30.0, timeout)),
         "follow_redirects": follow_redirects,
     }
@@ -1115,6 +1151,13 @@ def build_httpx_client(
         kwargs["event_hooks"] = hooks
     if auth is not None:
         kwargs["auth"] = auth
+    if _async:
+        # Wrap the synchronous origin guard before httpx awaits its hooks.
+        async def guard(request: Any) -> None:
+            for check in hooks.get("request", ()):
+                check(request)
+
+        return httpx.AsyncClient(**{**kwargs, "event_hooks": {"request": [guard]}})
     return httpx.Client(**kwargs)
 
 

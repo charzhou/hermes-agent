@@ -8,6 +8,7 @@ Modules:
 - ``subprocess_compat``: Cross-platform Windows console hiding and process-tree teardown.
 - ``ssl_verify``: Pure, per-client TLS context builder using ``truststore`` when available.
 - ``async_utils``: Leak-safe coroutine scheduling and sync/async bridging helpers.
+- ``execution``: Host-owned thread pools and ordered storage dispatch.
 - ``timeouts``: Monotonic ``Deadline`` and reasoning-model stale-timeout floors.
 """
 
@@ -28,6 +29,7 @@ from hermes_core.runtime.context import (
     propagate_context_to_thread,
     spawn_context_thread,
 )
+from hermes_core.runtime.execution import ExecutionPools
 from hermes_core.runtime.hooks import (
     FAIL_CLOSED_HOOKS,
     KNOWN_HOOKS,
@@ -115,6 +117,7 @@ __all__ = [
     "HookEntry",
     "HookRegistry",
     "IS_WINDOWS",
+    "ExecutionPools",
     "InterruptToken",
     "KNOWN_HOOKS",
     "MemoryEntry",

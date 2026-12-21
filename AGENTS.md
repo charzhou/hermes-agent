@@ -33,7 +33,7 @@ uv run --frozen python -c "from hermes_core._accel import HAS_NATIVE; print(HAS_
 uv run --frozen pytest -q -rs
 
 # Lint with ruff
-uv run --frozen ruff check hermes_core tests examples
+uv run --frozen ruff check hermes_core tests examples benchmarks
 
 # Verify clean-room import with empty environment
 env -i HOME=/nonexistent PATH=/usr/bin:/bin .venv/bin/python -B -c "import hermes_core; print(hermes_core.__version__)"
@@ -41,6 +41,6 @@ env -i HOME=/nonexistent PATH=/usr/bin:/bin .venv/bin/python -B -c "import herme
 
 ## Maintenance references
 
-- The [documentation index](docs/index.md) covers public interfaces, configuration, examples and host responsibilities. The four scripts in [examples/](examples/) use offline model clients by default.
+- The [documentation index](docs/index.md) covers public interfaces, configuration, examples and host responsibilities. The scripts in [examples/](examples/) use offline model clients by default.
 - The [main tracking guide](docs/main-tracking.md) records the two upstream snapshots, source locations, test coverage and pending reviews. Check equivalent behavior in both `agent/loop.py` and `agent/async_loop.py` when porting turn changes.
 - A single agent serializes its turns. The [host coordination example](docs/local-sqlite-workers.md) covers independent processes sharing a SQLite store or writable workspace. Keep cross-process scheduling in the host.

@@ -22,20 +22,19 @@ import logging
 import re
 import struct
 import threading
-import time
 from collections import OrderedDict
-from typing import Any, Callable
+from typing import Any
 
+from hermes_core.providers._transport import Request, SDKClient, Stream, make_isolated_sdk, sdk_headers, strip_sentinel
 from hermes_core.providers.base import (
     EmptyStreamError,
     InvalidProviderResponseError,
-    LLMClient,
     LLMResponse,
     ProviderStreamError,
     StreamCallbacks,
-    StreamStallError,
     ToolCall,
     UsageInfo,
+    _wire_schema,
     base_url_hostname,
     build_httpx_client,
     coerce_tool_name,
@@ -43,14 +42,10 @@ from hermes_core.providers.base import (
     normalize_finish_reason,
     normalize_reasoning_config,
     repair_tool_call_arguments_with_flag,
-    resolve_callbacks,
-    restore_tool_names,
     safe_invoke,
     sanitize_structure_surrogates,
     sanitize_surrogates,
-    strip_nullable_unions,
     tool_history_for_request,
-    tool_name_aliases,
 )
 from hermes_core.providers.metadata import get_model_max_output_tokens
 from hermes_core.runtime.timeouts import resolve_stream_stale_timeout
@@ -90,15 +85,6 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
-
-
-def _close_quietly(obj: Any) -> None:
-    close_fn = getattr(obj, "close", None)
-    if callable(close_fn):
-        try:
-            close_fn()
-        except Exception:
-            pass
 
 
 # ── Lazy SDK Import & Endpoint Helpers ──────────────────────────────────────
@@ -801,13 +787,13 @@ def convert_tools_to_anthropic(tools: list[dict[str, Any]] | None) -> list[dict[
         if not name:
             continue
         params = src.get("parameters") if src is not tool else (tool.get("input_schema") or tool.get("parameters"))
-        schema = strip_nullable_unions(params) if isinstance(params, dict) else {"type": "object", "properties": {}}
+        schema = _wire_schema(params) if isinstance(params, dict) else {"type": "object", "properties": {}}
         if not isinstance(schema, dict) or schema.get("type") != "object":
             schema = {"type": "object", "properties": {}}
         entry: dict[str, Any] = {
             "name": coerce_tool_name(name),
             "description": sanitize_surrogates(str(src.get("description") or "")),
-            "input_schema": sanitize_structure_surrogates(schema),
+            "input_schema": schema,
         }
         if "cache_control" in tool:
             entry["cache_control"] = copy.deepcopy(tool["cache_control"])
@@ -818,30 +804,12 @@ def convert_tools_to_anthropic(tools: list[dict[str, Any]] | None) -> list[dict[
 # ── SDK Client Builder ──────────────────────────────────────────────────────
 
 
-def _attach_sentinel_header_strip(http_client: Any, header_name: str, sentinel: str) -> None:
-    """Idempotently register an httpx request hook stripping a sentinel auth header."""
-    hooks = getattr(http_client, "event_hooks", None)
-    if not isinstance(hooks, dict):
-        return
-    req_hooks = hooks.setdefault("request", [])
-    marker = f"_hermes_strip_{header_name}"
-    if any(getattr(fn, marker, False) for fn in req_hooks):
-        return
-
-    def _strip(request: Any) -> None:
-        if request.headers.get(header_name) == sentinel:
-            del request.headers[header_name]
-
-    setattr(_strip, marker, True)
-    req_hooks.append(_strip)
-
-
 def build_anthropic_client(
     *, api_key: str | None = None, auth_token: str | None = None, base_url: str | None = None,
     default_headers: dict[str, str] | None = None, default_query: dict[str, str] | None = None,
     timeout: float = 120.0, ssl_verify: bool | str = True, ca_bundle: str | None = None,
     client_cert: str | tuple[str, str] | None = None, http_client: Any = None,
-    model: str = "", include_1m_beta: bool = False,
+    model: str = "", include_1m_beta: bool = False, _async: bool = False,
 ) -> tuple[Any, Any]:
     """Construct a zero-env ``anthropic.Anthropic`` client and its owned ``httpx.Client``.
 
@@ -858,18 +826,18 @@ def build_anthropic_client(
     if http_client is None:
         owned_http = build_httpx_client(
             timeout=timeout, ssl_verify=ssl_verify, ca_bundle=ca_bundle,
-            client_cert=client_cert, expected_base_url=effective_base_url,
+            client_cert=client_cert, expected_base_url=effective_base_url, _async=_async,
         )
         http_client = owned_http
 
     if using_sentinel:
-        _attach_sentinel_header_strip(http_client, "x-api-key", _ANTHROPIC_GATEWAY_SENTINEL)
+        strip_sentinel(http_client, "x-api-key", _ANTHROPIC_GATEWAY_SENTINEL, asynchronous=_async)
 
     headers: dict[str, Any] = {}
     if beta_val := anthropic_beta_header_for_route(base_url, model=model, include_1m_beta=include_1m_beta):
         headers["anthropic-beta"] = beta_val
     if default_headers:
-        headers.update(default_headers)
+        headers.update(sdk_headers(default_headers))
 
     omit_sentinel = getattr(sdk, "Omit", None)
     omit_obj = omit_sentinel() if callable(omit_sentinel) else None
@@ -897,34 +865,12 @@ def build_anthropic_client(
     client_kwargs["default_headers"] = headers
     if default_query:
         client_kwargs["default_query"] = dict(default_query)
-    return sdk.Anthropic(**client_kwargs), owned_http
+    factory = sdk.AsyncAnthropic if _async else sdk.Anthropic
+    client = make_isolated_sdk(factory, client_kwargs, "webhook_key")
+    return client, owned_http
 
 
 # ── Response & Stream Normalization ─────────────────────────────────────────
-
-
-class _UsageNormalizingStream:
-    """Wrap an Anthropic raw event stream to sanitize mid-stream ``usage: null`` fields."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-
-    def __iter__(self) -> _UsageNormalizingStream:
-        return self
-
-    def __next__(self) -> Any:
-        event = next(self._inner)
-        if getattr(event, "type", None) == "message_delta" and (usage := getattr(event, "usage", None)) is not None:
-            for attr in _USAGE_FIELDS:
-                if getattr(usage, attr, None) is None:
-                    try:
-                        setattr(usage, attr, 0)
-                    except Exception:
-                        pass
-        return event
-
-    def close(self) -> None:
-        _close_quietly(self._inner)
 
 
 def _assemble_anthropic_llm_response(
@@ -1004,11 +950,7 @@ def _is_stream_unsupported_error(exc: Exception) -> bool:
     return any(n in msg for n in ("stream is not supported", "streaming is not supported", "streaming not supported", "stream=true", "does not support stream"))
 
 
-def stream_anthropic_with_callbacks(
-    client: Any, request_kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
-    model: str = "", route_key: str = "", stale_timeout: float = 180.0,
-) -> LLMResponse:
-    """Execute a streaming Anthropic Messages call with event callbacks and completeness guards."""
+def _anthropic_stream(callbacks: StreamCallbacks, model: str, route_key: str, stale_timeout: float) -> Stream:
     text_parts: list[str] = []
     thinking_parts: list[str] = []
     # Buffer replay fields per block. Rebuilding a growing string for every
@@ -1033,129 +975,153 @@ def stream_anthropic_with_callbacks(
             blocks_by_index[idx].setdefault(key, []).append(chunk)
         safe_invoke(callbacks.on_thinking_delta if is_thinking else callbacks.on_text_delta, chunk)
 
-    try:
-        raw_stream = client.messages.create(**{**request_kwargs, "stream": True})
-    except Exception as exc:
-        if _is_stream_unsupported_error(exc):
-            fallback_kwargs = {k: v for k, v in request_kwargs.items() if k != "stream"}
-            return normalize_anthropic_response(client.messages.create(**fallback_kwargs), model=model, route_key=route_key)
-        raise
+    def feed(event: Any) -> None:
+        nonlocal stop_reason, response_id, response_model, saw_message_stop
+        # Normalize usage: null fields from the SDK before applying the delta.
+        if getattr(event, "type", None) == "message_delta" and (usage := getattr(event, "usage", None)) is not None:
+            for attr in _USAGE_FIELDS:
+                if getattr(usage, attr, None) is None:
+                    try:
+                        setattr(usage, attr, 0)
+                    except Exception:
+                        pass
+        etype = _field(event, "type")
+        if etype == "error":
+            err_obj = _field(event, "error") or {}
+            err_dict = err_obj.model_dump() if hasattr(err_obj, "model_dump") else (err_obj if isinstance(err_obj, dict) else {"message": str(err_obj)})
+            raise ProviderStreamError(status_code=None, body={"error": err_dict}, raw_text=json.dumps({"error": err_dict}, default=str))
 
-    last_event_at = time.monotonic()
-    wrapped = _UsageNormalizingStream(raw_stream)
-    try:
-        for event in wrapped:
-            now = time.monotonic()
-            if stale_timeout > 0 and (now - last_event_at) > stale_timeout:
-                raise StreamStallError(f"Anthropic stream stalled for {now - last_event_at:.1f}s (limit {stale_timeout:.0f}s)")
-            last_event_at = now
-            if callbacks.is_interrupted is not None and callbacks.is_interrupted():
-                break
+        if etype == "message_start":
+            if (msg_obj := _field(event, "message")) is not None:
+                response_id = _field(msg_obj, "id") or response_id
+                response_model = str(_field(msg_obj, "model") or response_model)
+                if (u := _field(msg_obj, "usage")) is not None:
+                    u_norm = UsageInfo.from_anthropic(u)
+                    usage_totals.update(
+                        cache_read_input_tokens=u_norm.cached_tokens,
+                        cache_creation_input_tokens=u_norm.cache_creation_tokens,
+                        input_tokens=max(0, u_norm.prompt_tokens - u_norm.cached_tokens - u_norm.cache_creation_tokens),
+                        output_tokens=u_norm.completion_tokens,
+                    )
+        elif etype == "content_block_start":
+            idx, cb = int(_field(event, "index", 0) or 0), _field(event, "content_block")
+            cb_type = _field(cb, "type")
+            if cb_type == "text":
+                initial = str(_field(cb, "text") or "")
+                blocks_by_index[idx] = {"type": "text", "text": [initial]}
+                if initial:
+                    _emit_stream_chunk(initial, is_thinking=False)
+            elif cb_type == "thinking":
+                initial = str(_field(cb, "thinking") or "")
+                blk: dict[str, Any] = {"type": "thinking", "thinking": [initial]}
+                if sig := _field(cb, "signature"):
+                    blk["signature"] = [str(sig)]
+                if route_key:
+                    blk["_route_key"] = route_key
+                blocks_by_index[idx] = blk
+                if initial:
+                    _emit_stream_chunk(initial, is_thinking=True)
+            elif cb_type == "redacted_thinking":
+                blk = {"type": "redacted_thinking", "data": str(_field(cb, "data") or "")}
+                if route_key:
+                    blk["_route_key"] = route_key
+                blocks_by_index[idx] = blk
+            elif cb_type == "tool_use":
+                tid, tname = str(_field(cb, "id") or ""), str(_field(cb, "name") or "")
+                blocks_by_index[idx] = {"type": "tool_use", "id": tid, "name": tname, "input": _field(cb, "input", {})}
+                tool_json_parts[idx] = []
+                if tname:
+                    _emit_first()
+                    safe_invoke(callbacks.on_tool_call_start, tname)
+        elif etype == "content_block_delta":
+            idx, delta = int(_field(event, "index", 0) or 0), _field(event, "delta")
+            dtype = _field(delta, "type")
+            if dtype == "text_delta" and (chunk := str(_field(delta, "text") or "")):
+                _emit_stream_chunk(chunk, is_thinking=False, idx=idx)
+            elif dtype == "thinking_delta" and (chunk := str(_field(delta, "thinking") or "")):
+                _emit_stream_chunk(chunk, is_thinking=True, idx=idx)
+            elif dtype == "signature_delta" and (sig_chunk := str(_field(delta, "signature") or "")) and idx in blocks_by_index:
+                blocks_by_index[idx].setdefault("signature", []).append(sig_chunk)
+            elif dtype == "input_json_delta" and (pj := str(_field(delta, "partial_json") or "")):
+                tool_json_parts.setdefault(idx, []).append(pj)
+        elif etype == "message_delta":
+            if sr := _field(_field(event, "delta"), "stop_reason"):
+                stop_reason = str(sr)
+            if (u := _field(event, "usage")) is not None:
+                for key in _USAGE_FIELDS:
+                    if isinstance(val := _field(u, key), int) and val > 0:
+                        usage_totals[key] = val
+        elif etype == "message_stop":
+            saw_message_stop = True
 
-            etype = _field(event, "type")
-            if etype == "error":
-                err_obj = _field(event, "error") or {}
-                err_dict = err_obj.model_dump() if hasattr(err_obj, "model_dump") else (err_obj if isinstance(err_obj, dict) else {"message": str(err_obj)})
-                raise ProviderStreamError(status_code=None, body={"error": err_dict}, raw_text=json.dumps({"error": err_dict}, default=str))
+    def finish(was_interrupted: bool) -> LLMResponse:
+        if not saw_message_stop and not was_interrupted:
+            raise EmptyStreamError("Anthropic stream closed prematurely without a message_stop event")
 
-            if etype == "message_start":
-                if (msg_obj := _field(event, "message")) is not None:
-                    response_id = _field(msg_obj, "id") or response_id
-                    response_model = str(_field(msg_obj, "model") or response_model)
-                    if (u := _field(msg_obj, "usage")) is not None:
-                        u_norm = UsageInfo.from_anthropic(u)
-                        usage_totals.update(
-                            cache_read_input_tokens=u_norm.cached_tokens,
-                            cache_creation_input_tokens=u_norm.cache_creation_tokens,
-                            input_tokens=max(0, u_norm.prompt_tokens - u_norm.cached_tokens - u_norm.cache_creation_tokens),
-                            output_tokens=u_norm.completion_tokens,
-                        )
-            elif etype == "content_block_start":
-                idx, cb = int(_field(event, "index", 0) or 0), _field(event, "content_block")
-                cb_type = _field(cb, "type")
-                if cb_type == "text":
-                    initial = str(_field(cb, "text") or "")
-                    blocks_by_index[idx] = {"type": "text", "text": [initial]}
-                    if initial:
-                        _emit_stream_chunk(initial, is_thinking=False)
-                elif cb_type == "thinking":
-                    initial = str(_field(cb, "thinking") or "")
-                    blk: dict[str, Any] = {"type": "thinking", "thinking": [initial]}
-                    if sig := _field(cb, "signature"):
-                        blk["signature"] = [str(sig)]
-                    if route_key:
-                        blk["_route_key"] = route_key
-                    blocks_by_index[idx] = blk
-                    if initial:
-                        _emit_stream_chunk(initial, is_thinking=True)
-                elif cb_type == "redacted_thinking":
-                    blk = {"type": "redacted_thinking", "data": str(_field(cb, "data") or "")}
-                    if route_key:
-                        blk["_route_key"] = route_key
-                    blocks_by_index[idx] = blk
-                elif cb_type == "tool_use":
-                    tid, tname = str(_field(cb, "id") or ""), str(_field(cb, "name") or "")
-                    blocks_by_index[idx] = {"type": "tool_use", "id": tid, "name": tname, "input": _field(cb, "input", {})}
-                    tool_json_parts[idx] = []
-                    if tname:
-                        _emit_first()
-                        safe_invoke(callbacks.on_tool_call_start, tname)
-            elif etype == "content_block_delta":
-                idx, delta = int(_field(event, "index", 0) or 0), _field(event, "delta")
-                dtype = _field(delta, "type")
-                if dtype == "text_delta" and (chunk := str(_field(delta, "text") or "")):
-                    _emit_stream_chunk(chunk, is_thinking=False, idx=idx)
-                elif dtype == "thinking_delta" and (chunk := str(_field(delta, "thinking") or "")):
-                    _emit_stream_chunk(chunk, is_thinking=True, idx=idx)
-                elif dtype == "signature_delta" and (sig_chunk := str(_field(delta, "signature") or "")) and idx in blocks_by_index:
-                    blocks_by_index[idx].setdefault("signature", []).append(sig_chunk)
-                elif dtype == "input_json_delta" and (pj := str(_field(delta, "partial_json") or "")):
-                    tool_json_parts.setdefault(idx, []).append(pj)
-            elif etype == "message_delta":
-                if sr := _field(_field(event, "delta"), "stop_reason"):
-                    stop_reason = str(sr)
-                if (u := _field(event, "usage")) is not None:
-                    for key in _USAGE_FIELDS:
-                        if isinstance(val := _field(u, key), int) and val > 0:
-                            usage_totals[key] = val
-            elif etype == "message_stop":
-                saw_message_stop = True
-    finally:
-        wrapped.close()
+        tool_calls: list[ToolCall] = []
+        replay_blocks: list[dict[str, Any]] = []
+        for idx in sorted(blocks_by_index):
+            blk = blocks_by_index[idx]
+            for key in ("text", "thinking", "signature"):
+                if key in blk:
+                    blk[key] = "".join(blk[key])
+            if blk.get("type") == "tool_use":
+                if was_interrupted:
+                    continue
+                raw_args = "".join(tool_json_parts.get(idx, [])) or blk["input"]
+                blk["input"] = complete_tool_arguments(raw_args, blk["name"])
+                tool_calls.append(ToolCall(id=blk["id"], name=blk["name"], arguments=json.dumps(blk["input"], ensure_ascii=False)))
+                replay_blocks.append(blk)
+            elif blk.get("type") != "text" or blk.get("text"):
+                replay_blocks.append(blk)
 
-    was_interrupted = bool(callbacks.is_interrupted and callbacks.is_interrupted())
-    if not saw_message_stop and not was_interrupted:
-        raise EmptyStreamError("Anthropic stream closed prematurely without a message_stop event")
+        return _assemble_anthropic_llm_response(
+            content_text="".join(text_parts) if text_parts else None,
+            reasoning_text="".join(thinking_parts) if thinking_parts else None,
+            tool_calls=tool_calls, replay_blocks=replay_blocks, stop_reason=stop_reason,
+            usage=UsageInfo.from_anthropic(usage_totals), model=response_model, response_id=response_id,
+        )
 
-    tool_calls: list[ToolCall] = []
-    replay_blocks: list[dict[str, Any]] = []
-    for idx in sorted(blocks_by_index):
-        blk = blocks_by_index[idx]
-        for key in ("text", "thinking", "signature"):
-            if key in blk:
-                blk[key] = "".join(blk[key])
-        if blk.get("type") == "tool_use":
-            if was_interrupted:
-                continue
-            raw_args = "".join(tool_json_parts.get(idx, [])) or blk["input"]
-            blk["input"] = complete_tool_arguments(raw_args, blk["name"])
-            tool_calls.append(ToolCall(id=blk["id"], name=blk["name"], arguments=json.dumps(blk["input"], ensure_ascii=False)))
-            replay_blocks.append(blk)
-        elif blk.get("type") != "text" or blk.get("text"):
-            replay_blocks.append(blk)
+    return Stream("Anthropic", callbacks, stale_timeout, feed, finish)
 
-    return _assemble_anthropic_llm_response(
-        content_text="".join(text_parts) if text_parts else None,
-        reasoning_text="".join(thinking_parts) if thinking_parts else None,
-        tool_calls=tool_calls, replay_blocks=replay_blocks, stop_reason=stop_reason,
-        usage=UsageInfo.from_anthropic(usage_totals), model=response_model, response_id=response_id,
+
+def _anthropic_request(
+    client: Any, request_kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
+    model: str, route_key: str, stale_timeout: float, stream: bool,
+) -> Request:
+    def normalize(response: Any) -> LLMResponse:
+        return normalize_anthropic_response(response, model=model, route_key=route_key)
+
+    create = client.messages.create
+    if not stream:
+        return Request(create, request_kwargs, normalize)
+
+    def without_stream(exc: Exception) -> Request | None:
+        if not _is_stream_unsupported_error(exc):
+            return None
+        return Request(create, {k: v for k, v in request_kwargs.items() if k != "stream"}, normalize)
+
+    return Request(
+        create, {**request_kwargs, "stream": True}, normalize,
+        _anthropic_stream(callbacks, model, route_key, stale_timeout), open_fallback=without_stream,
     )
+
+
+def stream_anthropic_with_callbacks(
+    client: Any, request_kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
+    model: str = "", route_key: str = "", stale_timeout: float = 180.0,
+) -> LLMResponse:
+    """Execute a streaming Anthropic Messages call with event callbacks and completeness guards."""
+    return _anthropic_request(
+        client, request_kwargs, callbacks=callbacks, model=model, route_key=route_key,
+        stale_timeout=stale_timeout, stream=True,
+    ).send()
 
 
 # ── Unified AnthropicClient ─────────────────────────────────────────────────
 
 
-class AnthropicClient(LLMClient):
+class AnthropicClient(SDKClient):
     """Enterprise Anthropic Messages API client implementing :class:`LLMClient`."""
 
     def __init__(
@@ -1170,6 +1136,7 @@ class AnthropicClient(LLMClient):
         client_cert: str | tuple[str, str] | None = None, sdk_client: Any = None,
         http_client: Any = None, include_1m_beta: bool = False,
         thinking_tracker: RejectedThinkingTracker | None = None,
+        async_sdk_client: Any = None, async_http_client: Any = None,
     ) -> None:
         self._model, self._api_key, self._auth_token = model, api_key, auth_token
         self._base_url, self._provider_name = base_url, provider_name
@@ -1182,8 +1149,7 @@ class AnthropicClient(LLMClient):
         self._ssl_verify, self._ca_bundle, self._client_cert = ssl_verify, ca_bundle, client_cert
         self._include_1m_beta = include_1m_beta
         self._thinking_tracker = thinking_tracker or RejectedThinkingTracker()
-        self._sdk_client, self._provided_http_client, self._owned_http_client = sdk_client, http_client, None
-        self._lock = threading.Lock()
+        super().__init__(sdk_client, http_client, async_sdk_client, async_http_client)
 
     @property
     def provider_name(self) -> str:
@@ -1201,19 +1167,18 @@ class AnthropicClient(LLMClient):
     def thinking_tracker(self) -> RejectedThinkingTracker:
         return self._thinking_tracker
 
-    def _get_sdk_client(self) -> Any:
-        with self._lock:
-            if self._sdk_client is not None:
-                return self._sdk_client
-            client, owned_http = build_anthropic_client(
-                api_key=self._api_key, auth_token=self._auth_token, base_url=self._base_url,
-                default_headers=self._default_headers, default_query=self._default_query or None,
-                timeout=self._request_timeout, ssl_verify=self._ssl_verify, ca_bundle=self._ca_bundle,
-                client_cert=self._client_cert, http_client=self._provided_http_client,
-                model=self._model, include_1m_beta=self._include_1m_beta,
-            )
-            self._sdk_client, self._owned_http_client = client, owned_http
-            return client
+    def _endpoint(self) -> str:
+        return normalize_anthropic_base_url(self._base_url) or ANTHROPIC_DEFAULT_BASE_URL
+
+    def _make_sdk(self, http_client: Any, *, asynchronous: bool) -> Any:
+        client, _ = build_anthropic_client(
+            api_key=self._api_key, auth_token=self._auth_token, base_url=self._base_url,
+            default_headers=self._default_headers, default_query=self._default_query or None,
+            timeout=self._request_timeout, ssl_verify=self._ssl_verify, ca_bundle=self._ca_bundle,
+            client_cert=self._client_cert, http_client=http_client, _async=asynchronous,
+            model=self._model, include_1m_beta=self._include_1m_beta,
+        )
+        return client
 
     def build_request_kwargs(
         self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
@@ -1295,59 +1260,22 @@ class AnthropicClient(LLMClient):
             kwargs["timeout"] = float(timeout)
         return kwargs
 
-    def complete(
-        self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | dict[str, Any] | None = None, model: str | None = None,
-        max_tokens: int | None = None, temperature: float | None = None, top_p: float | None = None,
-        stop: list[str] | None = None, reasoning: dict[str, Any] | str | None = None,
-        reasoning_effort: str | None = None, service_tier: str | None = None, stream: bool = True,
-        on_text_delta: Callable[[str], None] | None = None, on_thinking_delta: Callable[[str], None] | None = None,
-        on_tool_call_start: Callable[[str], None] | None = None, on_first_delta: Callable[[], None] | None = None,
-        is_interrupted: Callable[[], bool] | None = None, callbacks: StreamCallbacks | None = None,
-        prompt_cache: bool = True, cache_ttl: str = "5m", static_system_prefix: str | None = None,
-        session_id: str | None = None, extra_headers: dict[str, str] | None = None,
-        extra_body: dict[str, Any] | None = None, timeout: float | None = None,
-        stream_stale_timeout: float | None = None,
-    ) -> LLMResponse:
-        del session_id  # Anthropic Messages API caches by prefix markers, not session_id
-        target_model = model or self._model
-        aliases = tool_name_aliases(tools)
-        route_key = thinking_replay_route_key(self._base_url, target_model, self._provider_name)
-        resolved_cb = resolve_callbacks(
-            callbacks, on_text_delta=on_text_delta, on_thinking_delta=on_thinking_delta,
-            on_tool_call_start=on_tool_call_start, on_first_delta=on_first_delta, is_interrupted=is_interrupted,
-            tool_aliases=aliases,
-        )
-        client = self._get_sdk_client()
-        req_opts = dict(
-            tools=tools, tool_choice=tool_choice, model=target_model, max_tokens=max_tokens,
-            temperature=temperature, top_p=top_p, stop=stop, reasoning=reasoning,
-            reasoning_effort=reasoning_effort, service_tier=service_tier, prompt_cache=prompt_cache,
-            cache_ttl=cache_ttl, static_system_prefix=static_system_prefix,
-            extra_headers=extra_headers, extra_body=extra_body, timeout=timeout,
-        )
+    def _prepare(
+        self, client: Any, messages: list[dict[str, Any]], callbacks: StreamCallbacks,
+        stale: float, configured_timeout: float, *, stream: bool, model: str,
+        session_id: str | None, **options: Any,
+    ) -> Request:
+        route_key = thinking_replay_route_key(self._base_url, model, self._provider_name)
 
-        def _execute(*, disable_thinking: bool = False) -> LLMResponse:
-            kwargs = self.build_request_kwargs(messages, disable_thinking=disable_thinking, **req_opts)
-            if stream:
-                eff_effort = None if disable_thinking else (
-                    reasoning_effort or (
-                        reasoning.get("effort") if isinstance(reasoning, dict)
-                        else (reasoning if isinstance(reasoning, str) else self._reasoning_effort)
-                    )
-                )
-                eff_stale = resolve_stream_stale_timeout(
-                    target_model, stream_stale_timeout if stream_stale_timeout is not None else self._stream_stale_timeout,
-                    reasoning_effort=eff_effort,
-                )
-                return stream_anthropic_with_callbacks(
-                    client, kwargs, callbacks=resolved_cb, model=target_model, route_key=route_key, stale_timeout=eff_stale,
-                )
-            return normalize_anthropic_response(client.messages.create(**kwargs), model=target_model, route_key=route_key)
+        def build(disable_thinking: bool = False) -> Request:
+            kwargs = self.build_request_kwargs(messages, model=model, disable_thinking=disable_thinking, **options)
+            timeout = resolve_stream_stale_timeout(model, configured_timeout) if disable_thinking else stale
+            return _anthropic_request(
+                client, kwargs, callbacks=callbacks, model=model, route_key=route_key,
+                stale_timeout=timeout, stream=stream,
+            )
 
-        try:
-            return restore_tool_names(_execute(), aliases)
-        except Exception as exc:
+        def retry_without_thinking(exc: Exception) -> Request | None:
             err_msg = str(exc).lower()
             if getattr(exc, "status_code", None) == 400 and (
                 "invalid `signature` in `thinking`" in err_msg
@@ -1355,16 +1283,13 @@ class AnthropicClient(LLMClient):
                 or "thinking blocks cannot be modified" in err_msg
             ):
                 if self._thinking_tracker.mark_messages_rejected(route_key, messages) > 0:
-                    logger.info("Anthropic rejected replayed thinking signature on route %s; retrying with thinking disabled", route_key)
-                    return restore_tool_names(_execute(disable_thinking=True), aliases)
-            raise
+                    logger.info("Anthropic rejected replayed thinking on route %s, retrying without thinking", route_key)
+                    return build(disable_thinking=True)
+            return None
 
-    def close(self) -> None:
-        with self._lock:
-            sdk_client, owned_http = self._sdk_client, self._owned_http_client
-            self._sdk_client = self._owned_http_client = None
-        _close_quietly(sdk_client)
-        _close_quietly(owned_http)
+        request = build()
+        request.recover = retry_without_thinking
+        return request
 
 
 __all__ = [

@@ -16,7 +16,6 @@ Every instance is completely self-contained:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import copy
 import logging
 import threading
@@ -26,6 +25,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+from hermes_core.agent._transcript import TranscriptIndex
+from hermes_core.agent._turn_lock import TurnLock
 from hermes_core.agent.async_bridge import arun_conversation as _arun_conversation
 from hermes_core.agent.async_bridge import astream as _astream
 from hermes_core.agent.async_loop import arun_turn_loop
@@ -62,6 +63,7 @@ from hermes_core.persistence.memory_store import (
 from hermes_core.providers.base import LLMClient
 from hermes_core.providers.metadata import get_model_context_length
 from hermes_core.runtime.context import InterruptToken, current_run_context
+from hermes_core.runtime.execution import ExecutionPools, drain_on_cancel
 from hermes_core.runtime.hooks import HookRegistry
 from hermes_core.runtime.protocols import (
     ApprovalHandler,
@@ -186,6 +188,7 @@ class AIAgent:
         event_callback: EventCallback | None = None,
         iteration_budget: IterationBudget | None = None,
         interrupt_token: InterruptToken | None = None,
+        execution_pools: ExecutionPools | None = None,
         # Internal subagent wiring
         _spawn_depth: int = 0,
         _parent_session_id: str | None = None,
@@ -207,7 +210,8 @@ class AIAgent:
 
         # Locks & lifecycle state
         self._state_lock = threading.RLock()
-        self._turn_lock = threading.Lock()
+        self._turn_lock = TurnLock()
+        self.execution_pools = execution_pools
         self._closed: bool = False
         self._turn_running = False
         self._active_turn_callback: EventCallback | None = None
@@ -396,6 +400,7 @@ class AIAgent:
 
         # Conversation history & cumulative session usage
         self._history: list[dict[str, Any]] = []
+        self._transcript_index: TranscriptIndex | None = None
         self._session_usage: dict[str, int] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -510,11 +515,12 @@ class AIAgent:
     ) -> None:
         # Gate events originate in tool workers. Prefer their original run context
         # over the current turn, which may have advanced after cancellation.
-        ctx = current_run_context()
-        if not event.turn_id and ctx is not None and ctx.session_id == self.session_id:
-            event = replace(event, turn_id=ctx.turn_id, iteration=ctx.iteration)
-        if not event.turn_id and self._current_turn_id:
-            event = replace(event, turn_id=self._current_turn_id)
+        if not event.turn_id:
+            ctx = current_run_context()
+            if ctx is not None and ctx.session_id == self.session_id:
+                event = replace(event, turn_id=ctx.turn_id, iteration=ctx.iteration)
+            if not event.turn_id and self._current_turn_id:
+                event = replace(event, turn_id=self._current_turn_id)
         if (event.turn_id and event.turn_id == self._current_turn_id
                 and (not event.session_id or event.session_id == self.session_id)):
             if extra_callback is None:
@@ -536,6 +542,18 @@ class AIAgent:
                 self.hook_registry.emit_event(event)
             except Exception:
                 logger.debug("HookRegistry.emit_event raised", exc_info=True)
+
+    def _unobserved_deltas(self) -> bool:
+        """Check at emission time: callbacks and on_event hooks can change mid-stream."""
+        return (
+            self._active_turn_callback is None
+            and self.event_callback is None
+            and self._turn_running
+            and type(self) is AIAgent
+            and "_emit_event" not in vars(self)
+            and type(self)._emit_event is _DEFAULT_EMIT
+            and not self.hook_registry.has_hooks("on_event")
+        )
 
     def _record_usage(self, usage_dict: Mapping[str, Any]) -> None:
         with self._state_lock:
@@ -645,6 +663,7 @@ class AIAgent:
 
     def refresh_tools(self) -> frozenset[str]:
         """Explicitly re-resolve the tool surface (e.g. after registering custom tools or MCP)."""
+        self._transcript_index = None
         self._ensure_tools_resolved(force=True)
         return self._enabled_tool_names
 
@@ -687,209 +706,260 @@ class AIAgent:
         with self._turn_lock:
             if _cancelled is not None and _cancelled.is_set():
                 return self.config
-            if self._closed:
-                raise RuntimeError("AIAgent has been closed")
-
-            # Validate typed inputs BEFORE mutating any live state.
-            if provider is not None and not isinstance(provider, ProviderConfig):
-                raise TypeError(f"provider must be ProviderConfig, got {type(provider).__name__}")
-            if fallback_providers is not None:
-                fb_tuple = tuple(fallback_providers)
-                for idx, fb in enumerate(fb_tuple):
-                    if not isinstance(fb, ProviderConfig):
-                        raise TypeError(f"fallback_providers[{idx}] must be ProviderConfig, got {type(fb).__name__}")
-            else:
-                fb_tuple = None
-            if auxiliary_providers is not None:
-                aux_dict = dict(auxiliary_providers)
-                for k, v in aux_dict.items():
-                    if not isinstance(v, ProviderConfig):
-                        raise TypeError(f"auxiliary_providers[{k!r}] must be ProviderConfig, got {type(v).__name__}")
-            else:
-                aux_dict = None
-            if max_iterations is not None and isinstance(max_iterations, bool):
-                raise TypeError("max_iterations must be an int, not bool")
-            new_budget = IterationBudget(max_iterations) if max_iterations is not None else None
-            for field_name, value in (("system_prompt", system_prompt), ("system_prompt_append", system_prompt_append)):
-                if value is not _UNSET and value is not None and not isinstance(value, str):
-                    raise TypeError(f"{field_name} must be a string or None")
-            if approval is not None and not isinstance(approval, ApprovalConfig):
-                raise TypeError(f"approval must be ApprovalConfig, got {type(approval).__name__}")
-            if compression is not None and not isinstance(compression, CompressionConfig):
-                raise TypeError(f"compression must be CompressionConfig, got {type(compression).__name__}")
-            if delegation is not None and not isinstance(delegation, DelegationConfig):
-                raise TypeError(f"delegation must be DelegationConfig, got {type(delegation).__name__}")
-            if skill_curator is not None and not isinstance(skill_curator, SkillCuratorConfig):
-                raise TypeError(f"skill_curator must be SkillCuratorConfig, got {type(skill_curator).__name__}")
-
-            updates: dict[str, Any] = {}
-            if provider is not None:
-                updates["provider"] = provider
-            if fb_tuple is not None:
-                updates["fallback_providers"] = fb_tuple
-            if aux_dict is not None:
-                updates["auxiliary_providers"] = aux_dict
-            if max_iterations is not None:
-                updates["max_iterations"] = max_iterations
-            if approval is not None:
-                updates["approval"] = approval
-            if compression is not None:
-                updates["compression"] = compression
-            if delegation is not None:
-                updates["delegation"] = delegation
-            if skill_curator is not None:
-                updates["skill_curator"] = skill_curator
-            if redact_secrets is not None:
-                updates["redact_secrets"] = bool(redact_secrets)
-            if extra_secrets_to_redact is not None:
-                updates["extra_secrets_to_redact"] = tuple(extra_secrets_to_redact)
-            if system_prompt is not _UNSET:
-                updates["system_prompt"] = system_prompt
-            if system_prompt_append is not _UNSET:
-                updates["system_prompt_append"] = system_prompt_append
-            if enabled_toolsets is not _UNSET:
-                updates["enabled_toolsets"] = enabled_toolsets
-            if disabled_toolsets is not None:
-                updates["disabled_toolsets"] = disabled_toolsets
-            if defer_tool_search is not None:
-                updates["defer_tool_search"] = bool(defer_tool_search)
-
-            # Construct & validate replacement AgentConfig atomically before any mutation.
-            new_config = replace(self.config, **updates) if updates else self.config
-            clients_to_close: list[LLMClient] = []
-
-            with self._state_lock:
-                if self._closed:
-                    raise RuntimeError("AIAgent has been closed")
-                old_config = self.config
-                self.config = new_config
-
-                redaction_changed = (
-                    new_config.redact_secrets != old_config.redact_secrets
-                    or new_config.extra_secrets_to_redact != old_config.extra_secrets_to_redact
-                )
-                if redaction_changed:
-                    self._secret_redactor = SecretRedactor(
-                        enabled=new_config.redact_secrets,
-                        extra_secrets=new_config.extra_secrets_to_redact,
-                    )
-                    self._redactor._inner = self._secret_redactor
-
-                provider_changed = new_config.provider != old_config.provider
-                fallbacks_changed = new_config.fallback_providers != old_config.fallback_providers
-                aux_changed = new_config.auxiliary_providers != old_config.auxiliary_providers
-                client_swapped = llm_client is not _UNSET
-
-                if fallbacks_changed or provider_changed:
-                    clients_to_close.extend(self._fallback_clients.values())
-                    self._fallback_clients.clear()
-
-                if client_swapped:
-                    if self._owns_llm_client and self._llm_client is not None and self._llm_client is not llm_client:
-                        clients_to_close.append(self._llm_client)
-                    self._llm_client = llm_client
-                    self._owns_llm_client = llm_client is None
-                elif provider_changed and self._owns_llm_client:
-                    if self._llm_client is not None:
-                        clients_to_close.append(self._llm_client)
-                    self._llm_client = None
-
-                if provider_changed or aux_changed or client_swapped or redaction_changed:
-                    self._auxiliary_client.reconfigure(
-                        new_config,
-                        primary_client=self._llm_client,
-                        redact_secrets=new_config.redact_secrets,
-                        extra_secrets=new_config.extra_secrets_to_redact,
-                    )
-
-                if provider_changed:
-                    resolved_ctx_len = get_model_context_length(
-                        new_config.provider.model,
-                        provider=new_config.provider.api_mode.value,
-                        config_context_length=new_config.provider.context_length,
-                    )
-                    if isinstance(self.context_engine, ContextCompressor):
-                        self.context_engine.provider = new_config.provider.api_mode.value
-                    self.context_engine.update_model(new_config.provider.model, resolved_ctx_len)
-
-                approval_changed = new_config.approval != old_config.approval
-                if approval_handler is not _UNSET:
-                    self.approval_handler = approval_handler
-                if clarify_handler is not _UNSET:
-                    self.clarify_handler = clarify_handler
-                    self.clarify_gate.reconfigure(handler=clarify_handler)
-
-                if (
-                    approval_changed
-                    or redaction_changed
-                    or provider_changed
-                    or aux_changed
-                    or client_swapped
-                    or approval_handler is not _UNSET
-                ):
-                    gate_kwargs: dict[str, Any] = {
-                        "config": new_config.approval,
-                        "workspace_roots": new_config.resolve_workspace_roots(),
-                        "redactor": self._secret_redactor,
-                    }
-                    if approval_handler is not _UNSET:
-                        gate_kwargs["handler"] = approval_handler
-                    if new_config.approval.mode != "smart":
-                        gate_kwargs["smart_evaluator"] = None
-                    elif (
-                        old_config.approval.mode != "smart"
-                        or provider_changed
-                        or aux_changed
-                        or client_swapped
-                        or self.approval_gate.smart_evaluator is None
-                    ):
-                        gate_kwargs["smart_evaluator"] = SmartApprovalEvaluator(
-                            lambda msgs: self._auxiliary_client.complete_text("smart_approval", msgs)
-                        )
-                    self.approval_gate.reconfigure(**gate_kwargs)
-
-                compression_changed = new_config.compression != old_config.compression
-                if compression_changed or redaction_changed:
-                    if isinstance(self.context_engine, ContextCompressor):
-                        self.context_engine.reconfigure(
-                            new_config.compression,
-                            redact_secrets=new_config.redact_secrets,
-                            extra_secrets=new_config.extra_secrets_to_redact,
-                        )
-                    elif compression_changed:
-                        self.context_engine.reconfigure(new_config.compression)
-
-                curator_changed = new_config.skill_curator != old_config.skill_curator
-                if curator_review_handler is not _UNSET:
-                    self.curator_review_handler = curator_review_handler
-                if curator_changed or curator_review_handler is not _UNSET or redaction_changed:
-                    curator_kwargs: dict[str, Any] = {}
-                    if curator_changed:
-                        curator_kwargs["config"] = new_config.skill_curator
-                    if curator_review_handler is not _UNSET:
-                        curator_kwargs["review_handler"] = curator_review_handler
-                    if redaction_changed:
-                        curator_kwargs["redactor"] = self._secret_redactor
-                    self._skill_curator.reconfigure(**curator_kwargs)
-
-                if event_callback is not _UNSET:
-                    self.event_callback = event_callback
-
-                if new_budget is not None and self._owns_iteration_budget:
-                    self.iteration_budget = new_budget
-
-                if refresh_prompt:
-                    self._cached_system_prompt = None
-                    self._static_system_prefix = ""
-                    self._tools_resolved = False
-
+            config, clients_to_close = self._apply_config(
+                provider=provider,
+                fallback_providers=fallback_providers,
+                auxiliary_providers=auxiliary_providers,
+                max_iterations=max_iterations,
+                approval=approval,
+                compression=compression,
+                delegation=delegation,
+                skill_curator=skill_curator,
+                redact_secrets=redact_secrets,
+                extra_secrets_to_redact=extra_secrets_to_redact,
+                system_prompt=system_prompt,
+                system_prompt_append=system_prompt_append,
+                enabled_toolsets=enabled_toolsets,
+                disabled_toolsets=disabled_toolsets,
+                defer_tool_search=defer_tool_search,
+                refresh_prompt=refresh_prompt,
+                approval_handler=approval_handler,
+                clarify_handler=clarify_handler,
+                curator_review_handler=curator_review_handler,
+                event_callback=event_callback,
+                llm_client=llm_client,
+            )
             for stale in clients_to_close:
                 try:
                     stale.close()
                 except Exception:
                     logger.debug("Evicted LLMClient.close() failed during reconfigure()", exc_info=True)
+            return config
 
-            return self.config
+    def _apply_config(
+        self,
+        *,
+        provider: ProviderConfig | None = None,
+        fallback_providers: Sequence[ProviderConfig] | None = None,
+        auxiliary_providers: Mapping[str, ProviderConfig] | None = None,
+        max_iterations: int | None = None,
+        approval: ApprovalConfig | None = None,
+        compression: CompressionConfig | None = None,
+        delegation: DelegationConfig | None = None,
+        skill_curator: SkillCuratorConfig | None = None,
+        redact_secrets: bool | None = None,
+        extra_secrets_to_redact: Sequence[str] | None = None,
+        system_prompt: str | None = _UNSET,
+        system_prompt_append: str | None = _UNSET,
+        enabled_toolsets: Sequence[str] | None = _UNSET,
+        disabled_toolsets: Sequence[str] | None = None,
+        defer_tool_search: bool | None = None,
+        refresh_prompt: bool = False,
+        approval_handler: ApprovalHandler | ApprovalCallable | None = _UNSET,
+        clarify_handler: ClarifyHandler | ClarifyCallable | None = _UNSET,
+        curator_review_handler: CuratorReviewHandler | CuratorReviewCallable | None = _UNSET,
+        event_callback: EventCallback | None = _UNSET,
+        llm_client: LLMClient | None = _UNSET,
+    ) -> tuple[AgentConfig, list[LLMClient]]:
+        """Validate and install one configuration while the caller owns the turn lock."""
+        if self._closed:
+            raise RuntimeError("AIAgent has been closed")
+
+        # Validate typed inputs BEFORE mutating any live state.
+        if provider is not None and not isinstance(provider, ProviderConfig):
+            raise TypeError(f"provider must be ProviderConfig, got {type(provider).__name__}")
+        if fallback_providers is not None:
+            fb_tuple = tuple(fallback_providers)
+            for idx, fb in enumerate(fb_tuple):
+                if not isinstance(fb, ProviderConfig):
+                    raise TypeError(f"fallback_providers[{idx}] must be ProviderConfig, got {type(fb).__name__}")
+        else:
+            fb_tuple = None
+        if auxiliary_providers is not None:
+            aux_dict = dict(auxiliary_providers)
+            for k, v in aux_dict.items():
+                if not isinstance(v, ProviderConfig):
+                    raise TypeError(f"auxiliary_providers[{k!r}] must be ProviderConfig, got {type(v).__name__}")
+        else:
+            aux_dict = None
+        if max_iterations is not None and isinstance(max_iterations, bool):
+            raise TypeError("max_iterations must be an int, not bool")
+        new_budget = IterationBudget(max_iterations) if max_iterations is not None else None
+        for field_name, value in (("system_prompt", system_prompt), ("system_prompt_append", system_prompt_append)):
+            if value is not _UNSET and value is not None and not isinstance(value, str):
+                raise TypeError(f"{field_name} must be a string or None")
+        if approval is not None and not isinstance(approval, ApprovalConfig):
+            raise TypeError(f"approval must be ApprovalConfig, got {type(approval).__name__}")
+        if compression is not None and not isinstance(compression, CompressionConfig):
+            raise TypeError(f"compression must be CompressionConfig, got {type(compression).__name__}")
+        if delegation is not None and not isinstance(delegation, DelegationConfig):
+            raise TypeError(f"delegation must be DelegationConfig, got {type(delegation).__name__}")
+        if skill_curator is not None and not isinstance(skill_curator, SkillCuratorConfig):
+            raise TypeError(f"skill_curator must be SkillCuratorConfig, got {type(skill_curator).__name__}")
+
+        updates: dict[str, Any] = {}
+        if provider is not None:
+            updates["provider"] = provider
+        if fb_tuple is not None:
+            updates["fallback_providers"] = fb_tuple
+        if aux_dict is not None:
+            updates["auxiliary_providers"] = aux_dict
+        if max_iterations is not None:
+            updates["max_iterations"] = max_iterations
+        if approval is not None:
+            updates["approval"] = approval
+        if compression is not None:
+            updates["compression"] = compression
+        if delegation is not None:
+            updates["delegation"] = delegation
+        if skill_curator is not None:
+            updates["skill_curator"] = skill_curator
+        if redact_secrets is not None:
+            updates["redact_secrets"] = bool(redact_secrets)
+        if extra_secrets_to_redact is not None:
+            updates["extra_secrets_to_redact"] = tuple(extra_secrets_to_redact)
+        if system_prompt is not _UNSET:
+            updates["system_prompt"] = system_prompt
+        if system_prompt_append is not _UNSET:
+            updates["system_prompt_append"] = system_prompt_append
+        if enabled_toolsets is not _UNSET:
+            updates["enabled_toolsets"] = enabled_toolsets
+        if disabled_toolsets is not None:
+            updates["disabled_toolsets"] = disabled_toolsets
+        if defer_tool_search is not None:
+            updates["defer_tool_search"] = bool(defer_tool_search)
+
+        # Construct & validate replacement AgentConfig atomically before any mutation.
+        new_config = replace(self.config, **updates) if updates else self.config
+        clients_to_close: list[LLMClient] = []
+
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("AIAgent has been closed")
+            old_config = self.config
+            self._transcript_index = None
+            self.config = new_config
+
+            redaction_changed = (
+                new_config.redact_secrets != old_config.redact_secrets
+                or new_config.extra_secrets_to_redact != old_config.extra_secrets_to_redact
+            )
+            if redaction_changed:
+                self._secret_redactor = SecretRedactor(
+                    enabled=new_config.redact_secrets,
+                    extra_secrets=new_config.extra_secrets_to_redact,
+                )
+                self._redactor._inner = self._secret_redactor
+
+            provider_changed = new_config.provider != old_config.provider
+            fallbacks_changed = new_config.fallback_providers != old_config.fallback_providers
+            aux_changed = new_config.auxiliary_providers != old_config.auxiliary_providers
+            client_swapped = llm_client is not _UNSET
+
+            if fallbacks_changed or provider_changed:
+                clients_to_close.extend(self._fallback_clients.values())
+                self._fallback_clients.clear()
+
+            if client_swapped:
+                if self._owns_llm_client and self._llm_client is not None and self._llm_client is not llm_client:
+                    clients_to_close.append(self._llm_client)
+                self._llm_client = llm_client
+                self._owns_llm_client = llm_client is None
+            elif provider_changed and self._owns_llm_client:
+                if self._llm_client is not None:
+                    clients_to_close.append(self._llm_client)
+                self._llm_client = None
+
+            if provider_changed or aux_changed or client_swapped or redaction_changed:
+                self._auxiliary_client.reconfigure(
+                    new_config,
+                    primary_client=self._llm_client,
+                    redact_secrets=new_config.redact_secrets,
+                    extra_secrets=new_config.extra_secrets_to_redact,
+                )
+
+            if provider_changed:
+                resolved_ctx_len = get_model_context_length(
+                    new_config.provider.model,
+                    provider=new_config.provider.api_mode.value,
+                    config_context_length=new_config.provider.context_length,
+                )
+                if isinstance(self.context_engine, ContextCompressor):
+                    self.context_engine.provider = new_config.provider.api_mode.value
+                self.context_engine.update_model(new_config.provider.model, resolved_ctx_len)
+
+            approval_changed = new_config.approval != old_config.approval
+            if approval_handler is not _UNSET:
+                self.approval_handler = approval_handler
+            if clarify_handler is not _UNSET:
+                self.clarify_handler = clarify_handler
+                self.clarify_gate.reconfigure(handler=clarify_handler)
+
+            if (
+                approval_changed
+                or redaction_changed
+                or provider_changed
+                or aux_changed
+                or client_swapped
+                or approval_handler is not _UNSET
+            ):
+                gate_kwargs: dict[str, Any] = {
+                    "config": new_config.approval,
+                    "workspace_roots": new_config.resolve_workspace_roots(),
+                    "redactor": self._secret_redactor,
+                }
+                if approval_handler is not _UNSET:
+                    gate_kwargs["handler"] = approval_handler
+                if new_config.approval.mode != "smart":
+                    gate_kwargs["smart_evaluator"] = None
+                elif (
+                    old_config.approval.mode != "smart"
+                    or provider_changed
+                    or aux_changed
+                    or client_swapped
+                    or self.approval_gate.smart_evaluator is None
+                ):
+                    gate_kwargs["smart_evaluator"] = SmartApprovalEvaluator(
+                        lambda msgs: self._auxiliary_client.complete_text("smart_approval", msgs)
+                    )
+                self.approval_gate.reconfigure(**gate_kwargs)
+
+            compression_changed = new_config.compression != old_config.compression
+            if compression_changed or redaction_changed:
+                if isinstance(self.context_engine, ContextCompressor):
+                    self.context_engine.reconfigure(
+                        new_config.compression,
+                        redact_secrets=new_config.redact_secrets,
+                        extra_secrets=new_config.extra_secrets_to_redact,
+                    )
+                elif compression_changed:
+                    self.context_engine.reconfigure(new_config.compression)
+
+            curator_changed = new_config.skill_curator != old_config.skill_curator
+            if curator_review_handler is not _UNSET:
+                self.curator_review_handler = curator_review_handler
+            if curator_changed or curator_review_handler is not _UNSET or redaction_changed:
+                curator_kwargs: dict[str, Any] = {}
+                if curator_changed:
+                    curator_kwargs["config"] = new_config.skill_curator
+                if curator_review_handler is not _UNSET:
+                    curator_kwargs["review_handler"] = curator_review_handler
+                if redaction_changed:
+                    curator_kwargs["redactor"] = self._secret_redactor
+                self._skill_curator.reconfigure(**curator_kwargs)
+
+            if event_callback is not _UNSET:
+                self.event_callback = event_callback
+
+            if new_budget is not None and self._owns_iteration_budget:
+                self.iteration_budget = new_budget
+
+            if refresh_prompt:
+                self._cached_system_prompt = None
+                self._static_system_prefix = ""
+                self._tools_resolved = False
+
+        return self.config, clients_to_close
 
     async def areconfigure(
         self,
@@ -916,41 +986,46 @@ class AIAgent:
         event_callback: EventCallback | None = _UNSET,
         llm_client: LLMClient | None = _UNSET,
     ) -> AgentConfig:
-        """Async wrapper executing :meth:`reconfigure` off the event loop so waiting on
-        an in-flight turn never blocks concurrent coroutines.
-        """
-        # Cancelling to_thread only detaches the waiter. A pending worker
-        # must also check cancellation once it reaches the turn boundary.
-        cancelled = threading.Event()
-        try:
-            return await asyncio.to_thread(
-                self.reconfigure,
-                _cancelled=cancelled,
-                provider=provider,
-                fallback_providers=fallback_providers,
-                auxiliary_providers=auxiliary_providers,
-                max_iterations=max_iterations,
-                approval=approval,
-                compression=compression,
-                delegation=delegation,
-                skill_curator=skill_curator,
-                redact_secrets=redact_secrets,
-                extra_secrets_to_redact=extra_secrets_to_redact,
-                system_prompt=system_prompt,
-                system_prompt_append=system_prompt_append,
-                enabled_toolsets=enabled_toolsets,
-                disabled_toolsets=disabled_toolsets,
-                defer_tool_search=defer_tool_search,
-                refresh_prompt=refresh_prompt,
-                approval_handler=approval_handler,
-                clarify_handler=clarify_handler,
-                curator_review_handler=curator_review_handler,
-                event_callback=event_callback,
-                llm_client=llm_client,
-            )
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
+        """Queue updates with turns and close evicted async clients before returning."""
+        options = dict(
+            provider=provider,
+            fallback_providers=fallback_providers,
+            auxiliary_providers=auxiliary_providers,
+            max_iterations=max_iterations,
+            approval=approval,
+            compression=compression,
+            delegation=delegation,
+            skill_curator=skill_curator,
+            redact_secrets=redact_secrets,
+            extra_secrets_to_redact=extra_secrets_to_redact,
+            system_prompt=system_prompt,
+            system_prompt_append=system_prompt_append,
+            enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=disabled_toolsets,
+            defer_tool_search=defer_tool_search,
+            refresh_prompt=refresh_prompt,
+            approval_handler=approval_handler,
+            clarify_handler=clarify_handler,
+            curator_review_handler=curator_review_handler,
+            event_callback=event_callback,
+            llm_client=llm_client,
+        )
+        if getattr(self.reconfigure, "__func__", None) is not _DEFAULT_RECONFIGURE:
+            # A host override is allowed to perform blocking work and must
+            # observe the same calls and cancellation flag as before.
+            cancelled = threading.Event()
+            try:
+                return await asyncio.to_thread(self.reconfigure, _cancelled=cancelled, **options)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async with self._turn_lock:
+            # Never occupy an executor thread while waiting for the current
+            # turn: it might need that very thread for its next model call.
+            config, stale = self._apply_config(**options)
+            await _aclose_clients(stale)
+            return config
 
     def _reconstruct_static_prefix(self, cached_prompt: str, *, system_message: str | None = None) -> str:
         """Reconstruct the cacheable static prefix when resuming a persisted session."""
@@ -1000,7 +1075,7 @@ class AIAgent:
         except Exception as exc:
             self._record_persistence_error("update_prompt", exc)
 
-    def _ensure_system_prompt(self, *, system_message: str | None = None) -> str:
+    def _ensure_system_prompt(self, *, system_message: str | None = None, persist: bool = True) -> str:
         """Build the byte-stable system prompt ONCE per session; never rebuild mid-conversation."""
         with self._state_lock:
             self._ensure_tools_resolved()
@@ -1027,10 +1102,11 @@ class AIAgent:
             )
             self._cached_system_prompt = full_prompt
             self._static_system_prefix = static_prefix
-            self._save_system_prompt(full_prompt)
+            if persist:
+                self._save_system_prompt(full_prompt)
             return full_prompt
 
-    def _refresh_system_prompt_after_compression(self, *, system_message: str | None = None) -> str:
+    def _refresh_system_prompt_after_compression(self, *, system_message: str | None = None, persist: bool = True) -> str:
         """Refresh system prompt strictly at a context-compression boundary (the ONE allowed exception)."""
         with self._state_lock:
             self._ensure_tools_resolved(force=True)
@@ -1050,7 +1126,8 @@ class AIAgent:
             )
             self._cached_system_prompt = full_prompt
             self._static_system_prefix = static_prefix
-            self._save_system_prompt(full_prompt)
+            if persist:
+                self._save_system_prompt(full_prompt)
             return full_prompt
 
     # ── Provider route client management ─────────────────────────────────────
@@ -1156,24 +1233,6 @@ class AIAgent:
                 if self._end_turn():
                     self._release_resources()
 
-    @contextlib.asynccontextmanager
-    async def _aturn_lock(self) -> AsyncIterator[None]:
-        """Acquire ``_turn_lock`` without blocking the event loop or spawning threads when uncontended."""
-        acquired = self._turn_lock.acquire(blocking=False)
-        while not acquired:
-            fut = asyncio.ensure_future(asyncio.to_thread(self._turn_lock.acquire, True, 0.02))
-            try:
-                acquired = await asyncio.shield(fut)
-            except asyncio.CancelledError:
-                got = await fut
-                if got:
-                    self._turn_lock.release()
-                raise
-        try:
-            yield
-        finally:
-            self._turn_lock.release()
-
     async def _arun_conversation_native(
         self,
         user_message: str,
@@ -1185,7 +1244,7 @@ class AIAgent:
         _acquired_flag: list[bool] | None = None,
     ) -> TurnResult:
         """Execute a turn natively on the event loop while honoring ``_turn_lock`` serialization."""
-        async with self._aturn_lock():
+        async with self._turn_lock:
             self._begin_turn(event_callback)
             if _acquired_flag is not None:
                 _acquired_flag[0] = True
@@ -1303,6 +1362,7 @@ class AIAgent:
                 system_message=system_message,
             )
             with self._state_lock:
+                self._transcript_index = None
                 self._history = _snapshot_history(compacted)
             return compacted
 
@@ -1407,6 +1467,7 @@ class AIAgent:
                 self.session_id = new_session_id or f"sess_{uuid.uuid4().hex[:16]}"
                 self._task_id = self.session_id
                 self._session_start_date = datetime.now(UTC).strftime("%Y-%m-%d")
+                self._transcript_index = None
                 self._history.clear()
                 self._last_curated_fingerprint = None
                 self._cached_system_prompt = None
@@ -1459,6 +1520,7 @@ class AIAgent:
         with self._state_lock:
             if self._closed:
                 return False
+            self._transcript_index = None
             self._closed = True
             active = self._turn_running
         if active:
@@ -1473,7 +1535,7 @@ class AIAgent:
             self._auto_curate_on_session_end()
             self._release_resources()
 
-    def _release_resources(self) -> None:
+    def _release_resources(self, *, async_clients: list[LLMClient] | None = None) -> None:
         with self._state_lock:
             children = list(self._active_children)
             owned_clients: list[LLMClient] = list(self._fallback_clients.values())
@@ -1526,6 +1588,9 @@ class AIAgent:
             logger.debug("AuxiliaryClient.close() failed", exc_info=True)
 
         for client in owned_clients:
+            if async_clients is not None and callable(getattr(client, "aclose", None)):
+                async_clients.append(client)
+                continue
             try:
                 client.close()
             except Exception:
@@ -1553,7 +1618,9 @@ class AIAgent:
                 except Exception:
                     logger.debug("MCPClientManager.aclose_all() failed", exc_info=True)
         finally:
-            self._release_resources()
+            clients: list[LLMClient] = []
+            self._release_resources(async_clients=clients)
+            await _aclose_clients(clients)
 
     def __enter__(self) -> AIAgent:
         if self._mcp_manager is not None:
@@ -1571,6 +1638,25 @@ class AIAgent:
     async def __aexit__(self, *_exc: Any) -> None:
         await self.aclose()
 
+
+async def _aclose_clients(clients: list[LLMClient]) -> None:
+    if clients:
+        await drain_on_cancel(asyncio.create_task(_dispose_clients(clients)))
+
+
+async def _dispose_clients(clients: list[LLMClient]) -> None:
+    for client in clients:
+        try:
+            if callable(getattr(client, "aclose", None)):
+                await client.aclose()
+            else:
+                client.close()
+        except Exception:
+            logger.debug("Evicted LLMClient cleanup failed", exc_info=True)
+
+
+_DEFAULT_RECONFIGURE = AIAgent.reconfigure
+_DEFAULT_EMIT = AIAgent._emit_event
 
 __all__ = [
     "AIAgent",

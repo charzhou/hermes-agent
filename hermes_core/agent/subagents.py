@@ -736,6 +736,7 @@ class DelegationRunner:
             process_registry=parent.process_registry,
             llm_client=inherited_client,
             client_factory=parent._client_factory,
+            execution_pools=parent.execution_pools,
             event_callback=None,  # Parent emits SUBAGENT_START / SUBAGENT_END
             iteration_budget=child_budget,
             interrupt_token=child_token,

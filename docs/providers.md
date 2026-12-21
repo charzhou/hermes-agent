@@ -16,7 +16,7 @@
 三套 SDK 随包安装，在适配器需要时导入。默认协议为 `chat_completions`。创建客户端时，`create_llm_client` 默认检查模型名非空，不会向服务端查询模型是否存在。
 
 - **要运行完整回合**，使用 `AIAgent.run_conversation`、`arun_conversation` 或 `astream`。回合负责派发工具、切换路由、压缩上下文和更新会话。前两种方法返回 `TurnResult`，业务代码应检查 `completed`、`failure_reason` 与 `interrupted`。使用 `astream` 时检查 `TURN_END` 事件。`chat()` 只返回文本，可能包含未完成的部分回答。
-- **只需一次模型响应**，使用 `client.complete` 或 `await client.acomplete` 获取 `LLMResponse`，再由宿主处理 `tool_calls`。三个内置适配器的 `acomplete` 均通过 `asyncio.to_thread` 执行同步 SDK 请求。自定义客户端可覆盖该方法使用原生异步传输。
+- **只需一次模型响应**，使用 `client.complete` 或 `await client.acomplete` 获取 `LLMResponse`，再由宿主处理 `tool_calls`。内置适配器默认使用原生异步 SDK。只提供同步传输或自定义同步实现时，`acomplete` 将阻塞调用交给工作线程。
 - **只想检查请求格式**，使用下表中的构造方法。它们可以离线运行。SDK 后续还可能合并请求头、序列化参数并应用传输配置。
 
 | 协议 | 离线检查方法 | 重点检查 |
@@ -25,6 +25,48 @@
 | Responses | `build_responses_request_kwargs` | `instructions`、`input`、扁平函数声明、`store` |
 | Anthropic | `build_request_kwargs` | `system`、`messages`、`input_schema`、思考和缓存块 |
 | Gemini | `build_request_payload` | 返回模型名、`contents` 列表和配置字典，最后才转换成 SDK 类型 |
+
+<a id="async-clients"></a>
+
+### 异步客户端与预热
+
+Chat 和 Responses 使用 `AsyncOpenAI`，Anthropic 使用 `AsyncAnthropic`，Gemini 使用 `Client.aio`。同步与异步共用请求构造、响应解析及协议内重试规则。`warmup()` 和 `await awarmup()` 分别加载对应的依赖并创建客户端，均不发送请求。首次导入和 TLS 初始化仍有同步开销，长驻服务可在 Worker 接流量前完成预热。
+
+下面的函数演示在同一条已授权路由上复用客户端。调用时会发送真实请求。调用者需确保传入相互独立的会话 ID，并按上游配额限制并发。
+
+```python
+import asyncio
+
+from hermes_core import AgentConfig, AIAgent, ToolRegistry, create_llm_client
+
+
+async def run_batch(route, jobs):
+    limit = asyncio.Semaphore(16)
+    async with create_llm_client(route) as client:
+        await client.awarmup()
+
+        async def run(session_id, text):
+            cfg = AgentConfig(provider=route, session_id=session_id)
+            async with limit, AIAgent(cfg, llm_client=client, tool_registry=ToolRegistry()) as agent:
+                return await agent.arun_conversation(text)
+
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(sid, text)) for sid, text in jobs]
+        return [task.result() for task in tasks]
+```
+
+| 注入方式 | 同步调用 | 异步调用 |
+| --- | --- | --- |
+| 未指定传输 | 延迟创建同步 SDK | 每个事件循环独立创建并复用异步 SDK |
+| 仅 `sdk_client` 或 `http_client` | 使用注入对象 | 在模型线程池执行同一同步调用 |
+| 仅 `async_sdk_client` 或 `async_http_client` | 报错，避免意外访问其他端点 | 使用注入的异步 SDK 或 `httpx.AsyncClient`，绑定一个事件循环 |
+| 同步和异步分别注入 | 使用同步对象 | 使用异步对象 |
+
+同一方向同时指定两项时，直接注入的 SDK 优先。Gemini 的 `async_sdk_client` 应传提供 `models` 的异步对象，例如 `client.aio`。依赖同步辅助调用、压缩摘要或同步子代理的宿主，请同时提供同步传输或为这些任务提供独立的同步客户端。自定义覆盖 `complete()` 时，原有同步实现优先。
+
+`llm_client=` 注入的适配器由宿主关闭。`client_factory=` 创建的适配器由 Agent 关闭。异步使用时应在循环退出前 `await client.aclose()` 或使用 `async with`，宿主注入的异步 SDK 和 HTTP 对象仍由宿主关闭。原有同步适配器会调用同步 SDK 的 `close()`，部分 SDK 会连带关闭它使用的同步 HTTP 客户端。复用边界至少应包含租户、认证身份、端点和 TLS 策略。复用 SDK 允许复用连接，实际 TCP 复用取决于响应是否完整读完和对端的连接策略。
+
+原生异步流的回调运行在事件循环中，避免在回调里同步写日志或访问数据库。Agent 中断令牌能唤醒正在等待读取的原生异步请求。普通 `is_interrupted` 函数仍在事件到达时检查。直接消费适配器返回的部分响应时，检查 `finish_reason == "interrupted"`。中断的流保留已接收的文本和用量，并清空待执行的工具调用。通过 `Task.cancel()` 取消协程仍会传播 `CancelledError`。
 
 ### 用同一份工具声明检查四个协议
 
@@ -118,11 +160,11 @@ assert cfg.fallback_providers[0].context_length == 32_000
 | --- | --- |
 | 厂商密钥 | 传入 `api_key`。企业网关若只接受自定义请求头，可留 `api_key=None` 并设置 `default_headers` |
 | 路由地址 | OpenAI 传 SDK 基础地址，通常包含版本路径。Anthropic 适配器会去掉尾部 `/v1`，由 SDK 拼接 `/v1/messages` |
-| Google API 版本 | 传 `api_version` 给 Google GenAI 的 `HttpOptions`。其他三个协议的默认工厂不会使用此字段。Google 客户端固定传 `vertexai=False` |
+| Google API 版本 | 传 `api_version` 给 Google GenAI 的 `HttpOptions`。其他三个协议的默认工厂不会使用此字段。Google 客户端固定传 `vertexai=False`，未设置 `base_url` 时显式使用上表的默认服务地址 |
 | 附加参数 | OpenAI 和 Anthropic 接受 `extra_body`，同名的单次请求值优先。Gemini 以这些字段补充 `GenerateContentConfig`，已构造的字段优先，未知字段可能在本地校验时失败 |
 | 自定义路由身份 | 向 `create_llm_client(route, provider_name=...)` 或具体客户端传入名称。多个逻辑路由共用同一地址和模型时，建议分配不同的 `provider_name` |
 
-仅用网关头鉴权时，适配器给底层 SDK 提供占位凭证，并在 HTTP 请求阶段移除对应的占位值。OpenAI 在 SDK 支持 `Omit` 时会屏蔽未配置的组织与项目头。第三方 SDK 和宿主提供的 HTTP 客户端有各自的默认配置，升级依赖后建议复核最终请求。
+仅用网关头鉴权时，适配器给底层 SDK 提供占位凭证，并在 HTTP 请求阶段移除对应的占位值。合并请求头前会统一 `Authorization`、`X-Api-Key`、`x-goog-api-key` 和 OpenAI 组织、项目头的大小写。OpenAI 在 SDK 支持 `Omit` 时会屏蔽未配置的组织与项目头。第三方 SDK 和宿主提供的 HTTP 客户端有各自的默认配置，升级依赖后建议复核最终请求。
 
 下面用 `httpx.MockTransport` 截获实际 SDK 序列化后的请求，检查地址、请求头及 JSON。只使用示例值，不连接外部服务。
 
@@ -170,7 +212,7 @@ assert body["store"] is False and body["service_tier"] == "priority"
 
 ### TLS、私有 CA 与超时
 
-适配器自行创建 HTTP 客户端时，[build_httpx_client](../hermes_core/providers/base.py) 配置 TLS 上下文和同源检查。跟随重定向时会核对协议、主机与端口。跨源请求触发 `RedirectRefusedError`。传入自定义 `http_client` 时，宿主负责其 TLS、超时和重定向策略。
+适配器自行创建 HTTP 客户端时，[build_httpx_client](../hermes_core/providers/base.py) 配置 TLS 上下文和同源检查。跟随重定向时会核对协议、主机与端口。跨源请求触发 `RedirectRefusedError`。自建 HTTPX 客户端设置 `trust_env=False`，OpenAI 和 Anthropic 只保留显式传入的自定义请求头。以前依赖环境变量代理或厂商 `*_CUSTOM_HEADERS` 的宿主应显式传入代理客户端或 `default_headers`。传入 `http_client` 或 `async_http_client` 时，宿主负责其代理、TLS、超时和重定向策略。
 
 - `ssl_verify=True` 为默认值。[TLS 构造器](../hermes_core/runtime/ssl_verify.py) 优先使用 `truststore`，初始化失败时尝试标准库和可用的 `certifi` 证书。
 - `ssl_verify="/etc/certs/company-ca.pem"` 使用指定 CA 文件构造独立的信任库。`client_cert` 接受合并的 PEM 路径或 `("/etc/certs/client.crt", "/etc/certs/client.key")`，用于双向认证。

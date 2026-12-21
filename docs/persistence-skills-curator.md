@@ -138,6 +138,8 @@ store.close()
 
 [SQLiteSessionStore](../hermes_core/persistence/sqlite_store.py) 由宿主传入路径。文件库开启 WAL、`synchronous=NORMAL` 和外键检查。实例内使用 `RLock` 保护连接，追加消息、历史替换和迁移等多步操作采用 `BEGIN IMMEDIATE`，用量通过单条 `UPDATE` 累加。`busy_timeout_ms` 默认 5000，单位为毫秒，只控制数据库锁等待。
 
+异步服务若观察到 SQLite 写锁导致其他会话的事件交付暂停，可以配置[存储线程池](./configuration.md#execution-pools)。一个 Worker 内的多个 Agent 可共用配置。可选的批量调度降低线程切换开销，每条写入仍独立提交。回合取消时会等在途写入结束，强制取消若发生在提交和内存更新之间，会尝试按当前消息版本重新读取历史。恢复不代替跨进程互斥，也不会回滚工具副作用。
+
 - 同进程可共享一个实例。同一台机器上的多个进程各自打开本地文件连接，避免传递已打开的连接。`":memory:"` 适合单连接测试。
 - **宿主按 `(tenant_id, session_id)` 排队整个回合，取得执行权后再创建或恢复 Agent。** 即使两个请求没有时间重叠，复用旧实例也可能漏掉其他进程已经提交的历史。
 - 调度器还应协调相同工作区、共享技能目录与长期记忆的写入。在途工具、后台写任务和自动蒸馏退出后再释放资源。领取任务的数据库事务应短暂，模型调用与审批放在事务外。参见[单机多进程共享本地 SQLite](./local-sqlite-workers.md)。

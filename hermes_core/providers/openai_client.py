@@ -17,39 +17,33 @@ import copy
 import hashlib
 import json
 import logging
-import threading
-import time
 from typing import Any, Callable
 
+from hermes_core.providers._transport import Request, SDKClient, Stream, make_isolated_sdk, sdk_headers, strip_sentinel
 from hermes_core.providers.base import (
     EmptyStreamError,
     InvalidProviderResponseError,
-    LLMClient,
     LLMResponse,
     ProviderStreamError,
     StreamCallbacks,
-    StreamStallError,
     ToolCall,
     UsageInfo,
+    _clean_chat_batch,
+    _copy_clean_schema,
+    _wire_schema,
     base_url_hostname,
-    build_httpx_client,
     coerce_tool_name,
     complete_tool_arguments,
     deterministic_call_id,
     normalize_finish_reason,
     normalize_reasoning_config,
-    resolve_callbacks,
-    restore_tool_names,
     safe_invoke,
     sanitize_structure_surrogates,
     sanitize_surrogates,
-    strip_nullable_unions,
     tool_history_for_request,
-    tool_name_aliases,
 )
 from hermes_core.providers.error_classifier import FailoverReason, classify_api_error
 from hermes_core.providers.metadata import get_model_max_output_tokens, openai_model_rejects_reasoning
-from hermes_core.runtime.timeouts import resolve_stream_stale_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -90,15 +84,6 @@ def _uses_max_completion_tokens(model: str, base_url: str | None) -> bool:
         return False
     name = _bare_model(model)
     return any(name.startswith(p) for p in _OPENAI_MAX_COMPLETION_TOKENS_PREFIXES)
-
-
-def _close_quietly(obj: Any) -> None:
-    close_fn = getattr(obj, "close", None)
-    if callable(close_fn):
-        try:
-            close_fn()
-        except Exception:
-            pass
 
 
 def _raise_if_embedded_error(obj: Any) -> None:
@@ -155,6 +140,8 @@ def sanitize_chat_messages(
 ) -> list[dict[str, Any]]:
     """Produce wire-safe OpenAI Chat Completions message copies without mutating caller state."""
     del model, provider_name
+    if (plain := _clean_chat_batch(messages)) is not None:
+        return plain
     effective = tool_history_for_request(messages, tools, tool_choice=tool_choice)
     first_party = _is_openai_first_party(base_url)
 
@@ -225,12 +212,13 @@ def sanitize_chat_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, An
     for tool in tools:
         if not isinstance(tool, dict):
             continue
-        cleaned = copy.deepcopy(tool)
+        plain = _copy_clean_schema(tool)
+        cleaned = plain if plain is not None else copy.deepcopy(tool)
         cleaned.pop("cache_control", None)
         if cleaned.get("type") == "function" and isinstance(cleaned.get("function"), dict):
             fn = cleaned["function"]
             fn["name"] = coerce_tool_name(fn.get("name"))
-            if isinstance(fn.get("parameters"), dict):
+            if plain is None and isinstance(fn.get("parameters"), dict):
                 fn["parameters"] = sanitize_structure_surrogates(fn["parameters"])
         result.append(cleaned)
     return result
@@ -388,25 +376,7 @@ def _is_stream_options_error(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) in (400, 422) and "stream_options" in str(exc).lower()
 
 
-def _stream_chat_completions(
-    client: Any,
-    kwargs: dict[str, Any],
-    *,
-    callbacks: StreamCallbacks,
-    model: str = "",
-    stale_timeout: float = 180.0,
-) -> LLMResponse:
-    stream_kwargs = {**kwargs, "stream": True}
-    stream_kwargs.setdefault("stream_options", {"include_usage": True})
-    try:
-        raw_stream = client.chat.completions.create(**stream_kwargs)
-    except Exception as exc:
-        if _is_stream_options_error(exc) and "stream_options" in stream_kwargs:
-            stream_kwargs.pop("stream_options", None)
-            raw_stream = client.chat.completions.create(**stream_kwargs)
-        else:
-            raise
-
+def _chat_stream(callbacks: StreamCallbacks, model: str, stale_timeout: float) -> Stream:
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     reasoning_details_acc: list[dict[str, Any]] = []
@@ -421,90 +391,115 @@ def _stream_chat_completions(
             saw_first_delta = True
             safe_invoke(callbacks.on_first_delta)
 
-    last_event_at = time.monotonic()
-    try:
-        for chunk in raw_stream:
-            now = time.monotonic()
-            if stale_timeout > 0 and (now - last_event_at) > stale_timeout:
-                raise StreamStallError(f"Chat Completions stream stalled for {now - last_event_at:.1f}s (limit {stale_timeout:.0f}s)")
-            last_event_at, saw_any_chunk = now, True
-            if callbacks.is_interrupted is not None and callbacks.is_interrupted():
-                break
-            _raise_if_embedded_error(chunk)
+    def feed(chunk: Any) -> None:
+        nonlocal usage, raw_finish, resp_model, resp_id, saw_any_chunk
+        saw_any_chunk = True
+        _raise_if_embedded_error(chunk)
 
-            if (c_id := _field(chunk, "id")) and not resp_id:
-                resp_id = str(c_id)
-            if c_model := _field(chunk, "model"):
-                resp_model = str(c_model)
-            if (c_usage := _field(chunk, "usage")) is not None:
-                usage = UsageInfo.from_openai(c_usage)
+        if (c_id := _field(chunk, "id")) and not resp_id:
+            resp_id = str(c_id)
+        if c_model := _field(chunk, "model"):
+            resp_model = str(c_model)
+        if (c_usage := _field(chunk, "usage")) is not None:
+            usage = UsageInfo.from_openai(c_usage)
 
-            choices = _field(chunk, "choices")
-            if not choices:
-                continue
-            choice = choices[0]
-            if fr := _field(choice, "finish_reason"):
-                raw_finish = str(fr)
-            delta = _field(choice, "delta")
-            if delta is None:
-                continue
+        choices = _field(chunk, "choices")
+        if not choices:
+            return
+        choice = choices[0]
+        if fr := _field(choice, "finish_reason"):
+            raw_finish = str(fr)
+        delta = _field(choice, "delta")
+        if delta is None:
+            return
 
-            d_content = _field(delta, "content")
-            if isinstance(d_content, str) and d_content:
+        d_content = _field(delta, "content")
+        if isinstance(d_content, str) and d_content:
+            _emit_first()
+            text_parts.append(d_content)
+            safe_invoke(callbacks.on_text_delta, d_content)
+
+        d_refusal = _field(delta, "refusal")
+        if isinstance(d_refusal, str) and d_refusal:
+            _emit_first()
+            refusal_parts.append(d_refusal)
+
+        d_rc, d_rd = _extract_reasoning_from_obj(delta)
+        if d_rc:
+            _emit_first()
+            reasoning_parts.append(d_rc)
+            safe_invoke(callbacks.on_thinking_delta, d_rc)
+        if d_rd:
+            reasoning_details_acc.extend(d_rd)
+
+        d_tcs = _field(delta, "tool_calls")
+        if isinstance(d_tcs, list):
+            for tc_delta in d_tcs:
                 _emit_first()
-                text_parts.append(d_content)
-                safe_invoke(callbacks.on_text_delta, d_content)
+                acc.feed(tc_delta)
 
-            d_refusal = _field(delta, "refusal")
-            if isinstance(d_refusal, str) and d_refusal:
-                _emit_first()
-                refusal_parts.append(d_refusal)
+    def finish(was_interrupted: bool) -> LLMResponse:
+        if not saw_any_chunk and not was_interrupted:
+            raise EmptyStreamError("Chat Completions stream returned zero chunks")
 
-            d_rc, d_rd = _extract_reasoning_from_obj(delta)
-            if d_rc:
-                _emit_first()
-                reasoning_parts.append(d_rc)
-                safe_invoke(callbacks.on_thinking_delta, d_rc)
-            if d_rd:
-                reasoning_details_acc.extend(d_rd)
+        if not was_interrupted and not raw_finish:
+            raise EmptyStreamError("Chat Completions stream closed without a finish_reason")
+        if not was_interrupted and acc.has_calls and normalize_finish_reason(raw_finish) not in ("stop", "tool_calls"):
+            raise InvalidProviderResponseError(f"Chat tool turn ended with {raw_finish}")
+        tool_calls = [] if was_interrupted else acc.finalize()
+        content_text = "".join(text_parts) if text_parts else None
+        reasoning_text = "".join(reasoning_parts) if reasoning_parts else None
+        if refusal_parts and not content_text and not tool_calls:
+            content_text, finish_reason = "".join(refusal_parts), "content_filter"
+        else:
+            finish_reason = normalize_finish_reason(raw_finish, has_tool_calls=bool(tool_calls))
 
-            d_tcs = _field(delta, "tool_calls")
-            if isinstance(d_tcs, list):
-                for tc_delta in d_tcs:
-                    _emit_first()
-                    acc.feed(tc_delta)
-    finally:
-        _close_quietly(raw_stream)
+        if not content_text and not tool_calls and not reasoning_text and not was_interrupted:
+            raise EmptyStreamError("Chat Completions stream closed with no content or tool calls")
 
-    was_interrupted = bool(callbacks.is_interrupted and callbacks.is_interrupted())
-    if not saw_any_chunk and not was_interrupted:
-        raise EmptyStreamError("Chat Completions stream returned zero chunks")
+        provider_data: dict[str, Any] = {}
+        if reasoning_text:
+            provider_data["reasoning_content"] = reasoning_text
+        if reasoning_details_acc:
+            provider_data["reasoning_details"] = reasoning_details_acc
+        return LLMResponse(
+            content=content_text, tool_calls=tool_calls, finish_reason=finish_reason,
+            reasoning=reasoning_text, usage=usage, model=resp_model,
+            response_id=resp_id, provider_data=provider_data,
+        )
 
-    if not was_interrupted and not raw_finish:
-        raise EmptyStreamError("Chat Completions stream closed without a finish_reason")
-    if not was_interrupted and acc.has_calls and normalize_finish_reason(raw_finish) not in ("stop", "tool_calls"):
-        raise InvalidProviderResponseError(f"Chat tool turn ended with {raw_finish}")
-    tool_calls = [] if was_interrupted else acc.finalize()
-    content_text = "".join(text_parts) if text_parts else None
-    reasoning_text = "".join(reasoning_parts) if reasoning_parts else None
-    if refusal_parts and not content_text and not tool_calls:
-        content_text, finish_reason = "".join(refusal_parts), "content_filter"
-    else:
-        finish_reason = normalize_finish_reason(raw_finish, has_tool_calls=bool(tool_calls))
+    return Stream("Chat Completions", callbacks, stale_timeout, feed, finish)
 
-    if not content_text and not tool_calls and not reasoning_text and not was_interrupted:
-        raise EmptyStreamError("Chat Completions stream closed with no content or tool calls")
 
-    provider_data: dict[str, Any] = {}
-    if reasoning_text:
-        provider_data["reasoning_content"] = reasoning_text
-    if reasoning_details_acc:
-        provider_data["reasoning_details"] = reasoning_details_acc
-    return LLMResponse(
-        content=content_text, tool_calls=tool_calls, finish_reason=finish_reason,
-        reasoning=reasoning_text, usage=usage, model=resp_model,
-        response_id=resp_id, provider_data=provider_data,
-    )
+def _chat_request(
+    client: Any, kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
+    model: str, stale_timeout: float, stream: bool,
+) -> Request:
+    def normalize(response: Any) -> LLMResponse:
+        return normalize_chat_completion_response(response, model=model)
+
+    create = client.chat.completions.create
+    if not stream:
+        return Request(create, kwargs, normalize)
+    payload = {**kwargs, "stream": True}
+    payload.setdefault("stream_options", {"include_usage": True})
+    parser = _chat_stream(callbacks, model, stale_timeout)
+
+    def without_options(exc: Exception) -> Request | None:
+        if not _is_stream_options_error(exc):
+            return None
+        return Request(create, {k: v for k, v in payload.items() if k != "stream_options"}, normalize, parser)
+
+    return Request(create, payload, normalize, parser, open_fallback=without_options)
+
+
+def _stream_chat_completions(
+    client: Any, kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
+    model: str = "", stale_timeout: float = 180.0,
+) -> LLMResponse:
+    return _chat_request(
+        client, kwargs, callbacks=callbacks, model=model, stale_timeout=stale_timeout, stream=True,
+    ).send()
 
 
 # ── OpenAI Responses API Wire Conversion ────────────────────────────────────
@@ -700,9 +695,7 @@ def convert_tools_to_responses(tools: list[dict[str, Any]] | None) -> list[dict[
             "type": tool_type,
             "name": coerce_tool_name(src.get("name")),
             "description": sanitize_surrogates(str(src.get("description") or "")),
-            "parameters": sanitize_structure_surrogates(
-                strip_nullable_unions(params) if isinstance(params, dict) else {"type": "object", "properties": {}}
-            ),
+            "parameters": _wire_schema(params) if isinstance(params, dict) else {"type": "object", "properties": {}},
         })
     return result
 
@@ -1007,30 +1000,32 @@ class _ResponsesStreamAssembler:
         )
 
 
+def _responses_request(
+    client: Any, kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
+    model: str, issuer_kind: str, stale_timeout: float, stream: bool,
+) -> Request:
+    def normalize(response: Any) -> LLMResponse:
+        return normalize_responses_response(response, model=model, issuer_kind=issuer_kind)
+
+    parser = None
+    if stream:
+        assembler = _ResponsesStreamAssembler(callbacks=callbacks, model=model, issuer_kind=issuer_kind)
+        parser = Stream(
+            "OpenAI Responses", callbacks, stale_timeout, assembler.feed,
+            lambda stopped: assembler.finalize(was_interrupted=stopped),
+        )
+        kwargs = {**kwargs, "stream": True}
+    return Request(client.responses.create, kwargs, normalize, parser)
+
+
 def _stream_responses_api(
-    client: Any,
-    kwargs: dict[str, Any],
-    *,
-    callbacks: StreamCallbacks,
-    model: str = "",
-    issuer_kind: str = "openai_responses",
-    stale_timeout: float = 180.0,
+    client: Any, kwargs: dict[str, Any], *, callbacks: StreamCallbacks,
+    model: str = "", issuer_kind: str = "openai_responses", stale_timeout: float = 180.0,
 ) -> LLMResponse:
-    raw_stream = client.responses.create(**{**kwargs, "stream": True})
-    assembler = _ResponsesStreamAssembler(callbacks=callbacks, model=model, issuer_kind=issuer_kind)
-    last_event_at = time.monotonic()
-    try:
-        for event in raw_stream:
-            now = time.monotonic()
-            if stale_timeout > 0 and (now - last_event_at) > stale_timeout:
-                raise StreamStallError(f"OpenAI Responses stream stalled for {now - last_event_at:.1f}s (limit {stale_timeout:.0f}s)")
-            last_event_at = now
-            if callbacks.is_interrupted is not None and callbacks.is_interrupted():
-                break
-            assembler.feed(event)
-    finally:
-        _close_quietly(raw_stream)
-    return assembler.finalize(was_interrupted=bool(callbacks.is_interrupted and callbacks.is_interrupted()))
+    return _responses_request(
+        client, kwargs, callbacks=callbacks, model=model, issuer_kind=issuer_kind,
+        stale_timeout=stale_timeout, stream=True,
+    ).send()
 
 
 # ── Unified OpenAIClient ────────────────────────────────────────────────────
@@ -1040,7 +1035,7 @@ def _normalize_openai_api_mode(api_mode: str) -> str:
     return "responses" if (api_mode or "chat_completions").strip().lower() in ("responses", "openai_responses", "codex_responses") else "chat_completions"
 
 
-class OpenAIClient(LLMClient):
+class OpenAIClient(SDKClient):
     """Unified OpenAI Chat Completions and OpenAI Responses API client."""
 
     def __init__(
@@ -1053,6 +1048,7 @@ class OpenAIClient(LLMClient):
         temperature: float | None = None, ssl_verify: bool | str = True,
         ca_bundle: str | None = None, client_cert: str | tuple[str, str] | None = None,
         sdk_client: Any = None, http_client: Any = None,
+        async_sdk_client: Any = None, async_http_client: Any = None,
     ) -> None:
         self._model, self._api_key, self._base_url = model, api_key, base_url
         self._api_mode, self._provider_name = _normalize_openai_api_mode(api_mode), provider_name
@@ -1061,8 +1057,7 @@ class OpenAIClient(LLMClient):
         self._reasoning_effort, self._service_tier = reasoning_effort, service_tier
         self._prompt_caching, self._max_output_tokens, self._temperature = bool(prompt_caching), max_output_tokens, temperature
         self._ssl_verify, self._ca_bundle, self._client_cert = ssl_verify, ca_bundle, client_cert
-        self._sdk_client, self._provided_http_client, self._owned_http_client = sdk_client, http_client, None
-        self._lock = threading.Lock()
+        super().__init__(sdk_client, http_client, async_sdk_client, async_http_client)
 
     @property
     def provider_name(self) -> str:
@@ -1076,52 +1071,35 @@ class OpenAIClient(LLMClient):
     def api_mode(self) -> str:
         return self._api_mode
 
-    def _get_sdk_client(self) -> Any:
-        with self._lock:
-            if self._sdk_client is not None:
-                return self._sdk_client
-            import openai
+    def _endpoint(self) -> str:
+        return self._base_url or OPENAI_DEFAULT_BASE_URL
 
-            http_client = self._provided_http_client
-            if http_client is None:
-                self._owned_http_client = build_httpx_client(
-                    timeout=self._request_timeout, ssl_verify=self._ssl_verify, ca_bundle=self._ca_bundle,
-                    client_cert=self._client_cert, expected_base_url=self._base_url or OPENAI_DEFAULT_BASE_URL,
-                )
-                http_client = self._owned_http_client
+    def _make_sdk(self, http_client: Any, *, asynchronous: bool) -> Any:
+        import openai
 
-            omit_sentinel = getattr(openai, "Omit", None)
-            omit_obj = omit_sentinel() if callable(omit_sentinel) else None
-            headers: dict[str, Any] = dict(self._default_headers)
-            lower_keys = {k.lower() for k in headers}
-            if omit_obj is not None:
-                if "openai-organization" not in lower_keys:
-                    headers["OpenAI-Organization"] = omit_obj
-                if "openai-project" not in lower_keys:
-                    headers["OpenAI-Project"] = omit_obj
+        omit_sentinel = getattr(openai, "Omit", None)
+        omit_obj = omit_sentinel() if callable(omit_sentinel) else None
+        headers: dict[str, Any] = sdk_headers(self._default_headers)
+        lower_keys = {k.lower() for k in headers}
+        if omit_obj is not None:
+            if "openai-organization" not in lower_keys:
+                headers["OpenAI-Organization"] = omit_obj
+            if "openai-project" not in lower_keys:
+                headers["OpenAI-Project"] = omit_obj
 
-            using_sentinel = self._api_key is None
-            if using_sentinel and "authorization" not in lower_keys:
-                req_hooks = getattr(http_client, "event_hooks", None)
-                if isinstance(req_hooks, dict):
-                    r_list = req_hooks.setdefault("request", [])
-                    if not any(getattr(fn, "_hermes_strip_openai_sentinel", False) for fn in r_list):
-                        def _strip_openai_sentinel(request: Any) -> None:
-                            if request.headers.get("authorization") == f"Bearer {_OPENAI_GATEWAY_SENTINEL}":
-                                del request.headers["authorization"]
+        using_sentinel = self._api_key is None
+        if using_sentinel:
+            strip_sentinel(http_client, "authorization", f"Bearer {_OPENAI_GATEWAY_SENTINEL}", asynchronous=asynchronous)
 
-                        setattr(_strip_openai_sentinel, "_hermes_strip_openai_sentinel", True)
-                        r_list.append(_strip_openai_sentinel)
-
-            client_kwargs: dict[str, Any] = {
-                # Explicit non-empty api_key and base_url prevent openai SDK from reading os.environ
-                "api_key": _OPENAI_GATEWAY_SENTINEL if using_sentinel else self._api_key,
-                "base_url": self._base_url or OPENAI_DEFAULT_BASE_URL,
-                "max_retries": 0, "timeout": self._request_timeout, "http_client": http_client,
-                "default_headers": headers,
-            }
-            self._sdk_client = openai.OpenAI(**client_kwargs)
-            return self._sdk_client
+        client_kwargs: dict[str, Any] = {
+            # Explicit non-empty api_key and base_url prevent openai SDK from reading os.environ
+            "api_key": _OPENAI_GATEWAY_SENTINEL if using_sentinel else self._api_key,
+            "base_url": self._base_url or OPENAI_DEFAULT_BASE_URL,
+            "max_retries": 0, "timeout": self._request_timeout, "http_client": http_client,
+            "default_headers": headers,
+        }
+        factory = openai.AsyncOpenAI if asynchronous else openai.OpenAI
+        return make_isolated_sdk(factory, client_kwargs, "organization", "project", "admin_api_key", "webhook_secret")
 
     def _active_reasoning(
         self, target_model: str, reasoning: dict[str, Any] | str | None, reasoning_effort: str | None
@@ -1239,88 +1217,43 @@ class OpenAIClient(LLMClient):
             kwargs, service_tier=service_tier, extra_headers=extra_headers, extra_body=extra_body, timeout=timeout,
         )
 
-    def complete(
-        self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | dict[str, Any] | None = None, model: str | None = None,
-        max_tokens: int | None = None, temperature: float | None = None, top_p: float | None = None,
-        stop: list[str] | None = None, reasoning: dict[str, Any] | str | None = None,
-        reasoning_effort: str | None = None, service_tier: str | None = None, stream: bool = True,
-        on_text_delta: Callable[[str], None] | None = None, on_thinking_delta: Callable[[str], None] | None = None,
-        on_tool_call_start: Callable[[str], None] | None = None, on_first_delta: Callable[[], None] | None = None,
-        is_interrupted: Callable[[], bool] | None = None, callbacks: StreamCallbacks | None = None,
-        prompt_cache: bool = True, cache_ttl: str = "5m", static_system_prefix: str | None = None,
-        session_id: str | None = None, extra_headers: dict[str, str] | None = None,
-        extra_body: dict[str, Any] | None = None, timeout: float | None = None,
-        stream_stale_timeout: float | None = None,
-    ) -> LLMResponse:
-        del cache_ttl  # OpenAI prompt caching uses automatic prefix / prompt_cache_key
-        target_model = model or self._model
-        aliases = tool_name_aliases(tools)
-        resolved_cb = resolve_callbacks(
-            callbacks, on_text_delta=on_text_delta, on_thinking_delta=on_thinking_delta,
-            on_tool_call_start=on_tool_call_start, on_first_delta=on_first_delta, is_interrupted=is_interrupted,
-            tool_aliases=aliases,
-        )
-        eff_effort = reasoning_effort or (
-            reasoning.get("effort") if isinstance(reasoning, dict)
-            else (reasoning if isinstance(reasoning, str) else self._reasoning_effort)
-        )
-        eff_stale = resolve_stream_stale_timeout(
-            target_model, stream_stale_timeout if stream_stale_timeout is not None else self._stream_stale_timeout,
-            reasoning_effort=eff_effort,
-        )
-        client = self._get_sdk_client()
-        common = dict(
-            tools=tools, tool_choice=tool_choice, model=target_model, max_tokens=max_tokens,
-            temperature=temperature, top_p=top_p, reasoning=reasoning, reasoning_effort=reasoning_effort,
-            service_tier=service_tier, prompt_cache=prompt_cache, static_system_prefix=static_system_prefix,
-            session_id=session_id, extra_headers=extra_headers, extra_body=extra_body, timeout=timeout,
-        )
+    def _prepare(
+        self, client: Any, messages: list[dict[str, Any]], callbacks: StreamCallbacks,
+        stale: float, configured_timeout: float, *, stream: bool, model: str,
+        cache_ttl: str, stop: list[str] | None, **options: Any,
+    ) -> Request:
+        if self._api_mode != "responses":
+            payload = self.build_chat_request_kwargs(messages, model=model, stop=stop, **options)
+            return _chat_request(
+                client, payload, callbacks=callbacks, model=model, stale_timeout=stale, stream=stream,
+            )
 
-        if self._api_mode == "responses":
-            issuer_kind = _responses_issuer_kind(self._base_url, self._provider_name)
+        issuer = _responses_issuer_kind(self._base_url, self._provider_name)
+        payload = self.build_responses_request_kwargs(messages, model=model, **options)
 
-            def _send(payload: dict[str, Any]) -> LLMResponse:
-                if stream:
-                    return _stream_responses_api(
-                        client, payload, callbacks=resolved_cb, model=target_model,
-                        issuer_kind=issuer_kind, stale_timeout=eff_stale,
-                    )
-                return normalize_responses_response(
-                    client.responses.create(**payload), model=target_model, issuer_kind=issuer_kind
-                )
+        def send(body: dict[str, Any]) -> Request:
+            return _responses_request(
+                client, body, callbacks=callbacks, model=model, issuer_kind=issuer, stale_timeout=stale, stream=stream,
+            )
 
-            kwargs = self.build_responses_request_kwargs(messages, **common)
-            try:
-                result = _send(kwargs)
-            except Exception as exc:
-                if (
-                    not any(item.get("encrypted_content") for item in kwargs["input"])
-                    or classify_api_error(exc).reason is not FailoverReason.invalid_encrypted_content
-                    or (resolved_cb.is_interrupted and resolved_cb.is_interrupted())
-                ):
-                    raise
-                # Remove only provider-specific state on a fresh outbound copy.
-                # Tool call IDs and the original stored transcript remain intact.
-                clean_input = [
-                    {k: v for k, v in item.items() if k != "id"}
-                    for item in kwargs["input"] if item.get("type") != "reasoning"
-                ]
-                result = _send({**kwargs, "input": clean_input})
-        else:
-            kwargs = self.build_chat_request_kwargs(messages, stop=stop, **common)
-            if stream:
-                result = _stream_chat_completions(client, kwargs, callbacks=resolved_cb, model=target_model, stale_timeout=eff_stale)
-            else:
-                result = normalize_chat_completion_response(client.chat.completions.create(**kwargs), model=target_model)
-        return restore_tool_names(result, aliases)
+        def retry_without_ids(exc: Exception) -> Request | None:
+            if (
+                not any(item.get("encrypted_content") for item in payload["input"])
+                or classify_api_error(exc).reason is not FailoverReason.invalid_encrypted_content
+                or (callbacks.is_interrupted and callbacks.is_interrupted())
+            ):
+                return None
+            # Preserve the caller's history. Drop reasoning and provider IDs
+            # together on the single recovery request.
+            clean_input = [
+                {k: v for k, v in item.items() if k != "id"}
+                for item in payload["input"] if item.get("type") != "reasoning"
+            ]
+            return send({**payload, "input": clean_input})
 
-    def close(self) -> None:
-        with self._lock:
-            sdk_client, owned_http = self._sdk_client, self._owned_http_client
-            self._sdk_client = self._owned_http_client = None
-        _close_quietly(sdk_client)
-        _close_quietly(owned_http)
+        request = send(payload)
+        request.recover = retry_without_ids
+        return request
 
 
 __all__ = [

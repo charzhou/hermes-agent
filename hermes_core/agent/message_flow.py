@@ -20,7 +20,9 @@ import logging
 import re
 from typing import Any, Callable, Iterable
 
+from hermes_core._accel import NATIVE as _NATIVE
 from hermes_core.providers.base import (
+    _clean_chat_batch,
     coerce_tool_name,
     deterministic_call_id,
     normalize_finish_reason,
@@ -232,6 +234,10 @@ def _snapshot_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deep copy with the same memo for repeated rows and references inside sidecars."""
     if type(messages) is not list:
         return copy.deepcopy(messages)
+    if _NATIVE is not None and len(messages) >= 8:
+        batch = getattr(_NATIVE, "snapshot_message_batch", None)
+        if batch is not None and (snapshot := batch(messages)) is not None:
+            return snapshot
     result: list[dict[str, Any]] = []
     memo: dict[int, Any] = {id(messages): result}
     for msg in messages:
@@ -254,6 +260,10 @@ def clone_message_for_send(msg: Any) -> Any:
             for k, v in msg.items()
         }
     if isinstance(msg, list):
+        if _NATIVE is not None and type(msg) is list and len(msg) >= 8:
+            batch = getattr(_NATIVE, "clone_message_batch", None)
+            if batch is not None and (cloned := batch(msg)) is not None:
+                return cloned
         return [
             clone_message_for_send(v) if isinstance(v, (dict, list)) else v
             for v in msg
@@ -280,6 +290,8 @@ def strip_internal_fields(msg: dict[str, Any]) -> dict[str, Any]:
 
 def _wire_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Prepare ordinary text rows in one pass. Keep the full pipeline for richer payloads."""
+    if (plain := _clean_chat_batch(messages)) is not None:
+        return plain
     wire = []
     complex_rows = []
     for msg in messages:

@@ -216,12 +216,31 @@ assert config.resolve_workspace_roots() == ("/workspace", "/shared")
 | `event_callback` | `EventCallback \| None` | `None` | 直接调用事件观察函数，可能来自工作线程或事件循环。应尽快返回 |
 | `iteration_budget` | `IterationBudget \| None` | `None` | 未传时每个顶层回合重建。显式注入的共享预算不自动重置 |
 | `interrupt_token` | `InterruptToken \| None` | `None` | 未传时创建实例根令牌。每个回合再创建子令牌 |
+| `execution_pools` | `ExecutionPools \| None` | `None` | 按用途分配异步回合中的阻塞工作，默认不改变存储调用线程 |
 
 其他构造项如 `HookRegistry(callback_timeout=...)`、`SQLiteSessionStore(busy_timeout_ms=...)` 和 `ToolSearchConfig` 见[接口参考](./api-reference.md)。
 
+<a id="execution-pools"></a>
+
+### 让阻塞工作使用独立线程池
+
+`from hermes_core.runtime import ExecutionPools`。三个线程池字段都接收 `ThreadPoolExecutor`，可单独设置。线程池由宿主在每个 Worker 启动后创建，在该 Worker 的 Agent 和后台任务结束后关闭。子代理继承这份配置。容量要结合会话并发、工具运行时间、数据库连接数和上游限流选择。限制工作线程数之外，宿主还要控制等待队列长度。
+
+| 字段 | 作用 | 未传入时 |
+| --- | --- | --- |
+| `model` | 仅有同步实现的模型请求、异步回合中的压缩计算 | 事件循环默认线程池 |
+| `tools` | 未设执行超时的同步工具和上下文引擎的同步工具处理器 | 事件循环默认线程池 |
+| `storage` | 异步回合中的提示词保存、消息追加或版本替换、用量入账 | 在调用线程执行 |
+
+`storage_batch_size` 是每次调度最多携带的存储操作数，默认值为 1。要启用批量调度，先设置 `storage` 并让多个 Agent 共用同一个 `ExecutionPools` 实例。大于 1 时，同一事件循环在下一次调度时收集已经就绪的操作，每项使用自己的上下文、事务和结果。不会等待凑满一批。一个慢操作会延迟这一批的其他返回，建议从 4 或 8 开始做本机对照。
+
+原生异步请求和异步工具仍在事件循环上运行，带超时的同步工具沿用独立的超时处理。构造 Agent、同步回合、会话重置与手动压缩等同步接口不会自动转到存储池。只给允许跨线程访问的存储配置 `storage`。单个 SQLite 连接可先试一个写线程，避免多个线程等待同一把锁。每次提交仍按顺序等待完成，强制取消要等待已提交到线程池的写操作结束。慢写影响同一会话，较快的内存操作可能因线程调度而变慢。
+
+完整示例见 [local_worker_pool.py](../examples/local_worker_pool.py)，其中构造 Agent 也由宿主放在存储线程中。评估吞吐和事件循环延迟时可运行 [storage.py](../benchmarks/storage.py)。
+
 ## 5. 在回合之间更新
 
-- **时机**。同步调用 `agent.reconfigure(...)`，异步调用 `await agent.areconfigure(...)`。它们都等待当前回合退出，请从回合外发起。排队期间取消异步更新时，工作线程获得锁后跳过更新。已经提交的更新不会自动撤销。
+- **时机**。同步调用 `agent.reconfigure(...)`，异步调用 `await agent.areconfigure(...)`。它们都等待当前回合退出，请从回合外发起。默认实现按到达顺序排队，等待时不占用工作线程。排队期间取消会撤回更新。提交后取消会等待旧客户端清理完毕，已经生效的更新会保留。
 - **输入校验**。更新前检查参数，构造替换配置并预建需要的迭代预算。`max_iterations=0` 或 `2.5` 会在替换前被拒绝。注入的自定义组件仍需自行处理运行时错误。
 - **刷新边界**。已构建的提示词和工具列表默认保留，成功压缩或新会话开始时重新解析。传 `refresh_prompt=True` 让下一回合使用新的提示词与工具筛选。单独调用 `refresh_tools()` 只重新解析工具。
 - **客户端**。更换 `provider` 时关闭由 SDK 创建的旧主客户端，按需重建。显式注入的主客户端会继续使用。切换这类客户端时请传新的 `llm_client`，或传 `llm_client=None` 恢复工厂创建。

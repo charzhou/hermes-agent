@@ -41,6 +41,7 @@ AIAgent(
     client_factory: Callable[[ProviderConfig], LLMClient] | None = None,
     event_callback: EventCallback | None = None, iteration_budget: IterationBudget | None = None,
     interrupt_token: InterruptToken | None = None,
+    execution_pools: ExecutionPools | None = None,
 )
 ```
 
@@ -55,6 +56,7 @@ AIAgent(
 | `context_engine`、`auxiliary_client`、`skill_curator` | 当前上下文管理器、辅助模型客户端和技能蒸馏器 |
 | `approval_gate`、`clarify_gate`、`hook_registry` | 审批、澄清和回合钩子 |
 | `interrupt_token`、`iteration_budget` | 根中断令牌和当前预算 |
+| `execution_pools` | [宿主线程池](./configuration.md#execution-pools)，从 `hermes_core.runtime` 导入 `ExecutionPools(model=None, tools=None, storage=None, storage_batch_size=1)` |
 | `terminal_backend`、`process_registry`、`mcp_manager` | 终端按需创建。未配置 MCP 时管理器为 `None`。委派任务通过任务 ID 共用父级进程表 |
 
 ### 2.2 调用与控制
@@ -123,7 +125,7 @@ async areconfigure(
 ) -> AgentConfig
 ```
 
-更新等待回合锁。排队期间取消 `areconfigure()` 时，工作线程取得锁后跳过更新。`refresh_prompt=True` 使下一轮重新解析提示词和工具列表。其他刷新时机与 `None` 的语义见[配置与热更新](./configuration.md)。
+更新与回合共用同一队列。排队期间取消 `areconfigure()` 会撤回本次更新。默认实现提交更新后等待旧客户端关闭。`refresh_prompt=True` 使下一轮重新解析提示词和工具列表。其他刷新时机与 `None` 的语义见[配置与热更新](./configuration.md)。
 
 ### 2.4 TurnResult
 
@@ -467,7 +469,7 @@ remove_skill_file(name, rel_path) -> bool
 
 ### 7.1 LLMClient 与响应
 
-自定义 `LLMClient` 要提供 `provider_name`、`model`、`api_mode` 三个属性及 `complete`。默认 `acomplete` 使用 `asyncio.to_thread` 调用同步实现，异步客户端可自行覆盖。
+自定义 `LLMClient` 要提供 `provider_name`、`model`、`api_mode` 三个属性及 `complete`。默认 `acomplete` 在模型线程池或事件循环默认线程池调用同步实现，异步客户端可自行覆盖。三个内置适配器默认使用原生异步传输。
 
 ```text
 complete(
@@ -534,7 +536,7 @@ OpenAIClient(
     default_headers=None, extra_body=None, request_timeout=120.0, stream_stale_timeout=180.0,
     reasoning_effort=None, service_tier=None, prompt_caching=True, max_output_tokens=None,
     temperature=None, ssl_verify=True, ca_bundle=None, client_cert=None, sdk_client=None,
-    http_client=None,
+    http_client=None, async_sdk_client=None, async_http_client=None,
 )
 
 AnthropicClient(
@@ -543,6 +545,7 @@ AnthropicClient(
     stream_stale_timeout=180.0, reasoning_effort=None, service_tier=None, prompt_caching=True,
     max_output_tokens=None, temperature=None, ssl_verify=True, ca_bundle=None, client_cert=None,
     sdk_client=None, http_client=None, include_1m_beta=False, thinking_tracker=None,
+    async_sdk_client=None, async_http_client=None,
 )
 
 GoogleGenAIClient(
@@ -550,10 +553,13 @@ GoogleGenAIClient(
     default_headers=None, extra_body=None, request_timeout=120.0, stream_stale_timeout=180.0,
     reasoning_effort=None, prompt_caching=True, max_output_tokens=None, temperature=None,
     ssl_verify=True, ca_bundle=None, client_cert=None, sdk_client=None, http_client=None,
+    async_sdk_client=None, async_http_client=None,
 )
 ```
 
 `OpenAIClient` 处理 Chat Completions 和 Responses。`AnthropicClient` 处理 Messages。`GoogleGenAIClient` 处理 Google GenAI。独立使用时可通过 `build_chat_request_kwargs`、`build_responses_request_kwargs`、`build_request_kwargs` 或 `build_request_payload` 检查对应协议的组装结果。具体鉴权与传输要求见[协议适配器](./providers.md)。
+
+三个适配器均提供 `warmup() -> None` 和 `async awarmup() -> None`，按调用方式初始化客户端，不发送模型请求。`LLMClient` 支持 `with` 和 `async with`。异步用完后在所属事件循环中 `await client.aclose()`。注入与释放规则见[异步客户端](./providers.md#async-clients)。
 
 ### 7.3 辅助调用、错误分类和模型元数据
 

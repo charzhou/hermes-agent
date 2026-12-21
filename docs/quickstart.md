@@ -138,7 +138,7 @@ with TemporaryDirectory() as tmp, SQLiteSessionStore(Path(tmp) / "sessions.db") 
 
 ## 4. 接收流式事件
 
-只要结果时调用 `await agent.arun_conversation(...)`。需要增量、工具状态或交互通知时，遍历 `agent.astream(...)`。同一实例的同步和异步回合串行执行。
+只要结果时调用 `await agent.arun_conversation(...)`。需要增量、工具状态或交互通知时，遍历 `agent.astream(...)`。同一实例的同步和异步回合串行执行。多会话服务可在每个 Worker 中[预热内置客户端](./providers.md#async-clients)，再给独立会话分配各自的 Agent。
 
 ```python
 import asyncio

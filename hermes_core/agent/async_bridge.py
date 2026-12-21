@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 _SENTINEL = object()
 _DEFAULT_STREAM_QUEUE_MAXSIZE = 1024
+_DRAIN_BATCH = 64
 
 
 class _EventBuffer:
@@ -50,14 +51,19 @@ class _EventBuffer:
                 with contextlib.suppress(RuntimeError):
                     self._loop.call_soon_threadsafe(self._available.set)
 
-    async def get(self) -> Any:
+    async def get_batch(self) -> deque[Any] | list[Any]:
+        """Drain already queued callbacks without waiting for a batch to fill."""
         while True:
             with self._condition:
                 if self._items:
-                    item = self._items.popleft()
-                    if len(self._items) == _DEFAULT_STREAM_QUEUE_MAXSIZE - 1:
+                    size = len(self._items)
+                    if size <= _DRAIN_BATCH:
+                        batch, self._items = self._items, deque()
+                    else:
+                        batch = [self._items.popleft() for _ in range(_DRAIN_BATCH)]
+                    if size >= _DEFAULT_STREAM_QUEUE_MAXSIZE and len(self._items) < _DEFAULT_STREAM_QUEUE_MAXSIZE:
                         self._condition.notify_all()
-                    return item
+                    return batch
                 self._available.clear()
             await self._available.wait()
 
@@ -223,12 +229,12 @@ async def astream(
 
     try:
         while True:
-            item = await buffer.get()
-            if item is _SENTINEL:
-                break
-            yield item
-        if worker_error:
-            raise worker_error[0]
+            for item in await buffer.get_batch():
+                if item is _SENTINEL:
+                    if worker_error:
+                        raise worker_error[0]
+                    return
+                yield item
     finally:
         buffer.close()
         # A completed stream can still have unread events. Only signal a

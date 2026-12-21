@@ -52,6 +52,10 @@ with AIAgent(config, llm_client=OfflineClient(), tool_registry=ToolRegistry()) a
 
 运行中可用 `steer()` 追加指示或 `interrupt()` 请求停止。同步工具可能仍在执行，宿主需要等它们退出后再移交可写资源。配置变更通过 `reconfigure()` / `areconfigure()` 在回合之间生效。同一会话的系统提示词在压缩或显式指定 `refresh_prompt=True` 时刷新。参见[配置与热更新](docs/configuration.md)。
 
+### 并发服务
+
+四种内置协议都支持原生异步请求。常驻 Worker 可在启动时调用 `await client.awarmup()`，在同一事件循环内[复用客户端](docs/providers.md#async-clients)。只有同步客户端时保留线程执行路径。阻塞模型、工具和存储可分别指定[宿主线程池](docs/configuration.md#execution-pools)。同一实例仍串行执行回合，不同会话用独立 Agent 并发执行。
+
 ## SDK 和宿主如何分工
 
 ```mermaid
@@ -79,19 +83,20 @@ flowchart LR
 | [async_enterprise_harness.py](examples/async_enterprise_harness.py) | 多实例并发与流式消费 |
 | [local_office_harness.py](examples/local_office_harness.py) | 工作区、技能目录、智能审批、配置更新与技能蒸馏 |
 | [cloud_multitenant_harness.py](examples/cloud_multitenant_harness.py) | 租户作用域、模拟 K8s 后端、定时任务和审计。无需真实集群 |
+| [local_worker_pool.py](examples/local_worker_pool.py) | 两个进程按租户和会话分配任务，复用实例，停止后从本地 SQLite 恢复 |
 
 这些脚本均可用 `uv run --frozen python examples/文件名.py` 运行。完整宿主接入见[应用集成指南](docs/enterprise-harness-guide.md)和[部署设计](docs/enterprise-deployment-blueprint.md)。
 
 ## 开发与验证
 
-运行[离线性能基准](benchmarks/README.md)可分别测量同步与异步回合、长历史、流式回放、SQLite 会话浏览和包含模型等待的场景。
+[性能基准](benchmarks/README.md)覆盖本机 HTTP 流式并发、长会话、协议转换、事件交付和 SQLite 写入争用。测试只使用模拟模型和临时数据库。
 
 修改 `rust/` 后先运行 `uv run --frozen maturin develop --release`，避免测试加载旧扩展。在仓库根目录执行以下检查。
 
 ```bash
 uv run --frozen python -c "from hermes_core._accel import HAS_NATIVE; print('native', HAS_NATIVE)"
 uv run --frozen pytest -q -rs
-uv run --frozen ruff check hermes_core tests examples
+uv run --frozen ruff check hermes_core tests examples benchmarks
 env -i HOME=/nonexistent PATH=/usr/bin:/bin .venv/bin/python -B -c "import hermes_core as h; print(h.__version__, len(h.__all__))"
 ```
 

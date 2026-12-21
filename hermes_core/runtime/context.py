@@ -15,6 +15,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
+from hermes_core.runtime.execution import ExecutionPools
+
 __all__ = [
     "InterruptToken",
     "RunContext",
@@ -208,6 +210,7 @@ class RunContext:
     iteration: int = 0
     interrupt_token: InterruptToken = field(default_factory=InterruptToken)
     metadata: dict[str, Any] = field(default_factory=dict)
+    execution_pools: ExecutionPools | None = None
 
 
 _CURRENT_RUN_CONTEXT: contextvars.ContextVar[RunContext | None] = contextvars.ContextVar(
