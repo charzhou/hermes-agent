@@ -13,6 +13,7 @@ Enforces Hermes's core message-flow invariants:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -216,9 +217,38 @@ def sanitize_messages_surrogates(messages: list[dict[str, Any]]) -> bool:
     return sanitize_structure_surrogates(messages)
 
 
+def _is_text_row(msg: Any) -> bool:
+    """Only these two immutable fields can bypass nested copies and wire filtering."""
+    if type(msg) is not dict or len(msg) != 2:
+        return False
+    first, second = msg
+    return (
+        type(first) is str and type(second) is str
+        and type(msg.get("role")) is str and type(msg.get("content")) is str
+    )
+
+
+def _snapshot_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deep copy with the same memo for repeated rows and references inside sidecars."""
+    if type(messages) is not list:
+        return copy.deepcopy(messages)
+    result: list[dict[str, Any]] = []
+    memo: dict[int, Any] = {id(messages): result}
+    for msg in messages:
+        if _is_text_row(msg) and id(msg) not in memo:
+            row = msg.copy()
+            memo[id(msg)] = row
+        else:
+            row = copy.deepcopy(msg, memo)
+        result.append(row)
+    return result
+
+
 def clone_message_for_send(msg: Any) -> Any:
     """Structural clone of JSON-shaped message dicts/lists so wire edits never mutate history."""
     if isinstance(msg, dict):
+        if _is_text_row(msg):
+            return msg.copy()
         return {
             k: clone_message_for_send(v) if isinstance(v, (dict, list)) else v
             for k, v in msg.items()
@@ -245,6 +275,28 @@ def strip_internal_fields(msg: dict[str, Any]) -> dict[str, Any]:
         wire["content"] = clone_message_for_send(msg["api_content"])
     if wire.get("role") == "assistant" and "tool_calls" in wire and not wire["tool_calls"]:
         wire.pop("tool_calls", None)
+    return wire
+
+
+def _wire_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prepare ordinary text rows in one pass. Keep the full pipeline for richer payloads."""
+    wire = []
+    complex_rows = []
+    for msg in messages:
+        if _is_text_row(msg):
+            row = msg.copy()
+            for key in ("role", "content"):
+                if not row[key].isascii():
+                    row[key] = sanitize_surrogates(row[key])
+        elif isinstance(msg, dict):
+            row = strip_internal_fields(msg)
+            complex_rows.append(row)
+        else:
+            continue
+        wire.append(row)
+    if complex_rows:
+        canonicalize_api_tool_calls(complex_rows)
+        sanitize_messages_surrogates(complex_rows)
     return wire
 
 
@@ -546,7 +598,10 @@ def _prune_unanswered_tool_calls(messages: list[dict[str, Any]]) -> tuple[list[d
             pruned.append(msg)
             continue
         answered: set[str] = set()
-        for follower in messages[i + 1 :]:
+        # Only inspect the adjacent results. Slicing the remaining transcript
+        # for each assistant call makes a long tool conversation quadratic.
+        for j in range(i + 1, len(messages)):
+            follower = messages[j]
             if not (isinstance(follower, dict) and follower.get("role") == "tool"):
                 break
             answered.update(tool_result_id_variants(follower.get("tool_call_id")))
@@ -616,6 +671,44 @@ def _merge_consecutive_users(messages: list[dict[str, Any]]) -> tuple[list[dict[
     return merged, repairs
 
 
+def _already_paired(messages: list[dict[str, Any]]) -> bool:
+    """Recognize alternating turns with at most one directly matched call per tool round.
+
+    Anything ambiguous (batches, aliases, summaries, missing results) still
+    goes through the ordered repair passes below.
+    """
+    previous: str | None = None
+    pending: str | None = None
+    for msg in messages:
+        if type(msg) is not dict:
+            return False
+        role = msg.get("role")
+        if type(role) is not str:
+            return False
+        if pending is not None:
+            result_id = msg.get("tool_call_id")
+            if role != "tool" or type(result_id) is not str or result_id != pending:
+                return False
+            pending = None
+        elif role == "assistant":
+            if previous == role:
+                return False
+            calls = msg.get("tool_calls")
+            if calls is not None:
+                if type(calls) is not list or len(calls) != 1 or type(calls[0]) is not dict:
+                    return False
+                pending = calls[0].get("id")
+                if type(pending) is not str or not pending.strip():
+                    return False
+        elif role == "user":
+            if previous == role:
+                return False
+        elif role != "system":
+            return False
+        previous = role
+    return pending is None
+
+
 def repair_message_sequence(messages: list[dict[str, Any]]) -> int:
     """Enforce strict role alternation and valid tool_call/tool_result pairing in place.
 
@@ -627,7 +720,7 @@ def repair_message_sequence(messages: list[dict[str, Any]]) -> int:
 
     Returns total repairs applied.
     """
-    if not messages:
+    if not messages or _already_paired(messages):
         return 0
     total = 0
     current = messages

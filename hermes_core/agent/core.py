@@ -35,6 +35,7 @@ from hermes_core.agent.context_engine import DefaultContextEngine
 from hermes_core.agent.curator import CuratorReviewCallable, SkillCurator
 from hermes_core.agent.iteration_budget import IterationBudget
 from hermes_core.agent.loop import TurnResult, _perform_compression, run_turn_loop
+from hermes_core.agent.message_flow import _snapshot_history
 from hermes_core.agent.prompt_builder import (
     SubdirectoryHintTracker,
     build_system_prompt,
@@ -439,7 +440,7 @@ class AIAgent:
     def history(self) -> list[dict[str, Any]]:
         """Return a deep copy of the current conversation transcript."""
         with self._state_lock:
-            return copy.deepcopy(self._history)
+            return _snapshot_history(self._history)
 
     @property
     def system_prompt(self) -> str | None:
@@ -469,7 +470,7 @@ class AIAgent:
             )
         self._message_revision = getattr(existing, "message_revision", None)
         if existing is not None:
-            self._history = copy.deepcopy(existing.messages)
+            self._history = _snapshot_history(existing.messages)
             self._cached_system_prompt = existing.system_prompt or None
             message = existing.metadata.get("_hermes_system_message")
             self._session_system_message = message if isinstance(message, str) else None
@@ -1302,7 +1303,7 @@ class AIAgent:
                 system_message=system_message,
             )
             with self._state_lock:
-                self._history = copy.deepcopy(compacted)
+                self._history = _snapshot_history(compacted)
             return compacted
 
     def curate_skills(
@@ -1361,7 +1362,7 @@ class AIAgent:
             if not eligible:
                 return None
             self._last_curated_fingerprint = fp
-            return copy.deepcopy(self._history)
+            return _snapshot_history(self._history)
 
     def _auto_curate_on_session_end(self) -> CurationResult | None:
         """Run non-fatal automatic post-session skill distillation if configured and eligible."""
@@ -1491,13 +1492,13 @@ class AIAgent:
                 self.hook_registry.fire(
                     "on_session_end",
                     session_id=self.session_id,
-                    messages=copy.deepcopy(self._history),
+                    messages=_snapshot_history(self._history),
                 )
             except Exception:
                 logger.debug("on_session_end hook raised during close()", exc_info=True)
 
         try:
-            self.context_engine.on_session_end(self.session_id, copy.deepcopy(self._history))
+            self.context_engine.on_session_end(self.session_id, _snapshot_history(self._history))
         except Exception:
             logger.debug("context_engine.on_session_end failed during close()", exc_info=True)
 

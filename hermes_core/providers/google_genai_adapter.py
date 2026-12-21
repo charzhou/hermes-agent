@@ -964,7 +964,13 @@ def _merge_stream_replay_part(replay_parts: list[dict[str, Any]], rep: dict[str,
         and "thought_signature" not in replay_parts[-1]
         and bool(replay_parts[-1].get("thought")) == bool(rep.get("thought"))
     ):
-        replay_parts[-1]["text"] += rep["text"]
+        # Allocate a buffer only for runs that actually span multiple deltas.
+        # Joining at finalization keeps copying linear in the total text size.
+        parts = replay_parts[-1]["text"]
+        if isinstance(parts, str):
+            replay_parts[-1]["text"] = [parts, rep["text"]]
+        else:
+            parts.append(rep["text"])
     else:
         replay_parts.append(rep)
 
@@ -1076,6 +1082,9 @@ def stream_google_genai_with_callbacks(
 
     provider_data: dict[str, Any] = {"google_finish_reason": _google_reason_name(raw_finish)} if raw_finish else {}
     if replay_parts:
+        for part in replay_parts:
+            if isinstance(text_chunks := part.get("text"), list):
+                part["text"] = "".join(text_chunks)
         provider_data["google_content_parts"] = replay_parts
     if reasoning_text:
         provider_data["reasoning_content"] = reasoning_text

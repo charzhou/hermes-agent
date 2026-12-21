@@ -32,8 +32,16 @@ def fast_loads(data: str | bytes | bytearray | memoryview) -> Any:
     """Decode JSON string/bytes via ``orjson`` (falls back to stdlib ``json.loads``)."""
     if isinstance(data, memoryview):
         data = data.tobytes()
-    pattern = _LONG_INTEGER if isinstance(data, str) else _LONG_INTEGER_BYTES
-    if _orjson is not None and not (len(data) >= 19 and pattern.search(data)):
+    if _orjson is not None:
+        # A JSON string cannot contain numeric tokens. SQLite stores plain message
+        # text this way, so avoid a full second scan even for very long transcripts.
+        if len(data) >= 19 and not (
+            (type(data) is str and data.startswith('"'))
+            or (type(data) is bytes and data.startswith(b'"'))
+        ):
+            pattern = _LONG_INTEGER if isinstance(data, str) else _LONG_INTEGER_BYTES
+            if pattern.search(data):
+                return json.loads(data)
         try:
             return _orjson.loads(data)
         except Exception:

@@ -232,6 +232,8 @@ def _estimate_message_tokens(msg: Any, image_token_cost: int) -> int:
         return estimate_tokens_rough(str(msg))
     # Ultra-fast path for common plain text messages ({role, content[, name, tool_call_id]}).
     content = msg.get("content")
+    if type(msg) is dict and len(msg) == 2 and type(content) is str and type(role := msg.get("role")) is str:
+        return 6 + estimate_tokens_rough(role) + estimate_tokens_rough(content)
     if (
         isinstance(content, str)
         and len(msg) <= 4

@@ -94,11 +94,20 @@ def is_one_shot_request(
     """True when no later call can reuse a cache write (no tools, no assistant/tool history, <=1 user)."""
     if tools:
         return False
-    msgs = [m for m in (messages or []) if isinstance(m, dict)]
-    if any("cache_control" in m or _has_part_marker(m.get("content")) for m in msgs):
-        return False
-    roles = [m.get("role") for m in msgs]
-    return roles.count("user") <= 1 and not any(r in ("assistant", "tool") for r in roles)
+    seen_user = False
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        if "cache_control" in msg or _has_part_marker(msg.get("content")):
+            return False
+        role = msg.get("role")
+        if role in ("assistant", "tool"):
+            return False
+        if role == "user":
+            if seen_user:
+                return False
+            seen_user = True
+    return True
 
 
 def effective_cache_ttl(

@@ -686,6 +686,14 @@ def sanitize_surrogates(text: str) -> str:
     """Replace lone UTF-16 surrogate code points with U+FFFD (safe for JSON/UTF-8)."""
     if not isinstance(text, str) or text.isascii():
         return text
+    # Strict UTF-8 encoding checks valid non-ASCII text in native code. Keep
+    # the exact per-code-point replacement below for malformed input.
+    if type(text) is str and 64 <= len(text) <= 1_048_576:
+        try:
+            text.encode("utf-8")
+            return text
+        except UnicodeEncodeError:
+            pass
     return _SURROGATE_RE.sub("\ufffd", text)
 
 

@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from hermes_core.persistence.base import (
     SearchHit,
     SessionRecord,
     SessionStore,
+    _preview_prefix,
     extract_searchable_text,
     make_snippet,
     normalize_message_dict,
@@ -181,6 +183,18 @@ INSERT INTO messages (
     reasoning_details_json, finish_reason, token_count, timestamp,
     metadata_json, extra_json
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+# The search index duplicates the message body. Only project replay data, in a
+# fixed order independent of whether tenant_id/extra_json were added by migration.
+_SELECT_MESSAGES_SQL = """
+SELECT role, content_json, timestamp, tool_call_id, tool_calls_json, tool_name,
+       reasoning, reasoning_details_json, finish_reason, token_count, metadata_json, extra_json
+FROM messages WHERE tenant_id = ? AND session_id = ? ORDER BY msg_index ASC, id ASC
+"""
+
+_LIST_SESSIONS_SQL = """
+SELECT * FROM sessions WHERE tenant_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?
 """
 
 
@@ -355,34 +369,38 @@ class SQLiteSessionStore(SessionStore):
             raise PermissionError(f"Session {session_id!r} belongs to another tenant")
 
     def _row_to_message(self, row: sqlite3.Row) -> dict[str, Any]:
+        # Unpack the projection once instead of scanning column names for each field.
+        (
+            role, content_json, timestamp, tool_call_id, tool_calls_json, tool_name,
+            reasoning, reasoning_details_json, finish_reason, token_count, metadata_json, extra_json,
+        ) = row
         msg: dict[str, Any] = {
-            "role": row["role"],
-            "content": _json_loads(row["content_json"], None),
-            "timestamp": float(row["timestamp"]),
+            "role": role,
+            "content": _json_loads(content_json, None),
+            "timestamp": float(timestamp),
         }
-        if row["tool_call_id"] is not None:
-            msg["tool_call_id"] = row["tool_call_id"]
-        if row["tool_calls_json"] is not None:
-            msg["tool_calls"] = _json_loads(row["tool_calls_json"], [])
-        if row["tool_name"] is not None:
-            msg["name"] = row["tool_name"]
-        if row["reasoning"] is not None:
-            msg["reasoning"] = row["reasoning"]
-        if row["reasoning_details_json"] is not None:
-            msg["reasoning_details"] = _json_loads(row["reasoning_details_json"], None)
-        if row["finish_reason"] is not None:
-            msg["finish_reason"] = row["finish_reason"]
-        if row["token_count"] is not None:
-            msg["token_count"] = int(row["token_count"])
-        meta = _json_loads(row["metadata_json"], {})
-        if isinstance(meta, dict) and meta:
-            msg["metadata"] = meta
-        keys = row.keys()
-        if "extra_json" in keys and row["extra_json"]:
-            extra = _json_loads(row["extra_json"], {})
+        if tool_call_id is not None:
+            msg["tool_call_id"] = tool_call_id
+        if tool_calls_json is not None:
+            msg["tool_calls"] = _json_loads(tool_calls_json, [])
+        if tool_name is not None:
+            msg["name"] = tool_name
+        if reasoning is not None:
+            msg["reasoning"] = reasoning
+        if reasoning_details_json is not None:
+            msg["reasoning_details"] = _json_loads(reasoning_details_json, None)
+        if finish_reason is not None:
+            msg["finish_reason"] = finish_reason
+        if token_count is not None:
+            msg["token_count"] = int(token_count)
+        if metadata_json != "{}":
+            meta = _json_loads(metadata_json, {})
+            if isinstance(meta, dict) and meta:
+                msg["metadata"] = meta
+        if extra_json and extra_json != "{}":
+            extra = _json_loads(extra_json, {})
             if isinstance(extra, dict):
-                for k, v in extra.items():
-                    msg[k] = v
+                msg.update(extra)
         return msg
 
     def _row_to_session(self, row: sqlite3.Row, messages: list[dict[str, Any]]) -> SessionRecord:
@@ -484,10 +502,7 @@ class SQLiteSessionStore(SessionStore):
                     "SELECT * FROM sessions WHERE tenant_id = ? AND session_id = ?",
                     (tenant_id, sid),
                 ).fetchone()
-                msg_rows = self._conn.execute(
-                    "SELECT * FROM messages WHERE tenant_id = ? AND session_id = ? ORDER BY msg_index ASC, id ASC",
-                    (tenant_id, sid),
-                ).fetchall()
+                msg_rows = self._conn.execute(_SELECT_MESSAGES_SQL, (tenant_id, sid)).fetchall()
                 self._conn.execute("COMMIT")
                 return self._row_to_session(row, [self._row_to_message(r) for r in msg_rows])
             except Exception:
@@ -503,10 +518,7 @@ class SQLiteSessionStore(SessionStore):
             ).fetchone()
             if row is None:
                 return None
-            msg_rows = self._conn.execute(
-                "SELECT * FROM messages WHERE tenant_id = ? AND session_id = ? ORDER BY msg_index ASC, id ASC",
-                (tenant_id, session_id),
-            ).fetchall()
+            msg_rows = self._conn.execute(_SELECT_MESSAGES_SQL, (tenant_id, session_id)).fetchall()
             messages = [self._row_to_message(r) for r in msg_rows]
             return self._row_to_session(row, messages)
 
@@ -756,23 +768,38 @@ class SQLiteSessionStore(SessionStore):
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    """
-                    SELECT * FROM sessions
-                    WHERE tenant_id = ?
-                    ORDER BY updated_at DESC
-                    LIMIT ? OFFSET ?
-                    """,
+                    _LIST_SESSIONS_SQL,
                     (tenant_id, max(0, limit), max(0, offset)),
                 ).fetchall()
 
             results: list[SessionRecord] = []
             for row in rows:
-                msg_rows = self._conn.execute(
-                    "SELECT * FROM messages WHERE tenant_id = ? AND session_id = ? ORDER BY msg_index ASC, id ASC",
-                    (tenant_id, row["session_id"]),
-                ).fetchall()
+                msg_rows = self._conn.execute(_SELECT_MESSAGES_SQL, (tenant_id, row["session_id"])).fetchall()
                 results.append(self._row_to_session(row, [self._row_to_message(r) for r in msg_rows]))
             return results
+
+    def _list_session_previews(self, limit: int, tenant_id: str) -> list[tuple[SessionRecord, int]]:
+        with self._lock:
+            self._ensure_open()
+            # The count and the preview must see the same snapshot across writers.
+            # Use a read transaction, never reserve the database for writing.
+            self._conn.execute("BEGIN")
+            try:
+                rows = self._conn.execute(_LIST_SESSIONS_SQL, (tenant_id, limit, 0)).fetchall()
+                results = []
+                for row in rows:
+                    key = (tenant_id, row["session_id"])
+                    count = self._conn.execute(
+                        "SELECT COUNT(*) FROM messages WHERE tenant_id=? AND session_id=?", key,
+                    ).fetchone()[0]
+                    with closing(self._conn.execute(_SELECT_MESSAGES_SQL, key)) as cursor:
+                        prefix = _preview_prefix(self._row_to_message(r) for r in cursor)
+                    results.append((self._row_to_session(row, prefix), count))
+                self._conn.execute("COMMIT")
+                return results
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def delete_session(self, session_id: str, *, tenant_id: str = "") -> bool:
         with self._lock:

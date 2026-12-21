@@ -18,6 +18,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any, Callable, Optional
 
+from hermes_core.persistence._previews import session_previews
 from hermes_core.runtime.protocols import SearchHit, SessionRecord, SessionStore
 from hermes_core.tools.registry import ToolExecutionContext, ToolRegistry, tool_error
 
@@ -260,8 +261,8 @@ def _browse_sessions(
     current_session_id: Optional[str] = None,
     redactor: Optional[Callable[[str], str]] = None,
 ) -> str:
-    records = store.list_sessions(limit=limit + 5)
-    filtered = [r for r in records if not current_session_id or r.session_id != current_session_id][:limit]
+    records = session_previews(store, limit + 5)
+    filtered = [(r, n) for r, n in records if not current_session_id or r.session_id != current_session_id][:limit]
     results = [
         {
             "session_id": r.session_id,
@@ -269,10 +270,10 @@ def _browse_sessions(
             "model": r.model,
             "created_at": _format_timestamp(r.created_at),
             "updated_at": _format_timestamp(r.updated_at),
-            "message_count": len(r.messages),
+            "message_count": count if count is not None else len(r.messages),
             "preview": _session_preview(r, redactor),
         }
-        for r in filtered
+        for r, count in filtered
     ]
     return json.dumps(
         {

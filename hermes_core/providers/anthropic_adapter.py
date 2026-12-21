@@ -1011,6 +1011,8 @@ def stream_anthropic_with_callbacks(
     """Execute a streaming Anthropic Messages call with event callbacks and completeness guards."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
+    # Buffer replay fields per block. Rebuilding a growing string for every
+    # delta copies the entire prefix repeatedly on long text/thinking streams.
     blocks_by_index: dict[int, dict[str, Any]] = {}
     tool_json_parts: dict[int, list[str]] = {}
     usage_totals: dict[str, int] = dict.fromkeys(_USAGE_FIELDS, 0)
@@ -1028,7 +1030,7 @@ def stream_anthropic_with_callbacks(
         (thinking_parts if is_thinking else text_parts).append(chunk)
         if idx is not None and idx in blocks_by_index:
             key = "thinking" if is_thinking else "text"
-            blocks_by_index[idx][key] = blocks_by_index[idx].get(key, "") + chunk
+            blocks_by_index[idx].setdefault(key, []).append(chunk)
         safe_invoke(callbacks.on_thinking_delta if is_thinking else callbacks.on_text_delta, chunk)
 
     try:
@@ -1073,14 +1075,14 @@ def stream_anthropic_with_callbacks(
                 cb_type = _field(cb, "type")
                 if cb_type == "text":
                     initial = str(_field(cb, "text") or "")
-                    blocks_by_index[idx] = {"type": "text", "text": initial}
+                    blocks_by_index[idx] = {"type": "text", "text": [initial]}
                     if initial:
                         _emit_stream_chunk(initial, is_thinking=False)
                 elif cb_type == "thinking":
                     initial = str(_field(cb, "thinking") or "")
-                    blk: dict[str, Any] = {"type": "thinking", "thinking": initial}
+                    blk: dict[str, Any] = {"type": "thinking", "thinking": [initial]}
                     if sig := _field(cb, "signature"):
-                        blk["signature"] = str(sig)
+                        blk["signature"] = [str(sig)]
                     if route_key:
                         blk["_route_key"] = route_key
                     blocks_by_index[idx] = blk
@@ -1106,7 +1108,7 @@ def stream_anthropic_with_callbacks(
                 elif dtype == "thinking_delta" and (chunk := str(_field(delta, "thinking") or "")):
                     _emit_stream_chunk(chunk, is_thinking=True, idx=idx)
                 elif dtype == "signature_delta" and (sig_chunk := str(_field(delta, "signature") or "")) and idx in blocks_by_index:
-                    blocks_by_index[idx]["signature"] = blocks_by_index[idx].get("signature", "") + sig_chunk
+                    blocks_by_index[idx].setdefault("signature", []).append(sig_chunk)
                 elif dtype == "input_json_delta" and (pj := str(_field(delta, "partial_json") or "")):
                     tool_json_parts.setdefault(idx, []).append(pj)
             elif etype == "message_delta":
@@ -1129,6 +1131,9 @@ def stream_anthropic_with_callbacks(
     replay_blocks: list[dict[str, Any]] = []
     for idx in sorted(blocks_by_index):
         blk = blocks_by_index[idx]
+        for key in ("text", "thinking", "signature"):
+            if key in blk:
+                blk[key] = "".join(blk[key])
         if blk.get("type") == "tool_use":
             if was_interrupted:
                 continue

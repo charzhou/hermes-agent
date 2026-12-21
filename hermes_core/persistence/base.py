@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from hermes_core.runtime.protocols import (
@@ -57,6 +57,27 @@ def normalize_message_dict(message: Mapping[str, Any] | MessageRecord) -> dict[s
             row["id"] = message.id
         return copy.deepcopy(row)
     return copy.deepcopy(dict(message))
+
+
+def _preview_prefix(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep all preview candidates up to a guaranteed nonempty user message.
+
+    The tool handles multimodal content and redaction outside the store lock. A
+    prior multipart message may still win, so don't assume the first string wins.
+    """
+    prefix = []
+    for msg in messages:
+        # Don't invoke custom equality/string methods under the store lock.
+        if type(msg) is not dict or type(msg.get("role")) is not str:
+            prefix.append(msg)
+            continue
+        if msg["role"] != "user":
+            continue
+        prefix.append(msg)
+        content = msg.get("content")
+        if type(content) is str and content.strip():
+            break
+    return prefix
 
 
 def extract_searchable_text(content: Any) -> str:

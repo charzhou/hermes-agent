@@ -43,15 +43,14 @@ from typing import TYPE_CHECKING, Any
 from hermes_core.agent.compression import ContextCompressor
 from hermes_core.agent.iteration_budget import allows_another_model_call
 from hermes_core.agent.message_flow import (
+    _snapshot_history,
+    _wire_messages,
     build_tool_result_message,
-    canonicalize_api_tool_calls,
     clone_message_for_send,
     close_interrupted_tool_sequence,
     inject_steer_after_tool_results,
     normalize_finish_reason,
     repair_message_sequence,
-    sanitize_messages_surrogates,
-    strip_internal_fields,
     strip_internal_markup,
     strip_think_blocks,
     uniquify_tool_call_ids,
@@ -249,7 +248,7 @@ def _process_pre_llm_hooks(
         turn_id=turn_id,
         model=agent.config.provider.model,
         user_message=user_message,
-        messages=copy.deepcopy(messages),
+        messages=_snapshot_history(messages),
     )
     effective = user_message
     for res in results:
@@ -504,7 +503,7 @@ def _prepare_wire_request(
     )
     # Single structural clone when using default pass-through prepare_messages
     if type(agent.context_engine).prepare_messages is ContextEngine.prepare_messages:
-        wire_msgs = [strip_internal_fields(m) for m in messages if isinstance(m, dict)]
+        wire_msgs = _wire_messages(messages)
     else:
         wire_msgs = [clone_message_for_send(m) for m in messages if isinstance(m, dict)]
         wire_msgs = agent.context_engine.prepare_messages(
@@ -512,9 +511,7 @@ def _prepare_wire_request(
             conversation_messages=messages,
             budget_tokens=ctx_len,
         )
-        wire_msgs = [strip_internal_fields(m) for m in wire_msgs if isinstance(m, dict)]
-    canonicalize_api_tool_calls(wire_msgs)
-    sanitize_messages_surrogates(wire_msgs)
+        wire_msgs = _wire_messages(wire_msgs)
 
     wire_tools = clone_message_for_send(tools) if tools else None
     extra_body = dict(provider_cfg.extra_body) if provider_cfg.extra_body else {}
@@ -1166,7 +1163,7 @@ def run_turn_loop(
             if conversation_history is not None:
                 history = [copy.deepcopy(dict(m)) for m in conversation_history if isinstance(m, Mapping)]
             else:
-                history = copy.deepcopy(agent._history)
+                history = _snapshot_history(agent._history)
 
             # Strip any stale/extra leading system messages and place session's byte-stable system prompt at index 0
             non_system = [m for m in history if m.get("role") != "system"]
@@ -1241,7 +1238,7 @@ def run_turn_loop(
             if turn_token.is_set():
                 reason = turn_token.reason or "Interrupted before model call"
                 with agent._state_lock:
-                    agent._history = copy.deepcopy(messages)
+                    agent._history = _snapshot_history(messages)
                 _emit(
                     StreamEvent(
                         type=EventType.TURN_END,
@@ -1282,7 +1279,7 @@ def run_turn_loop(
                 if turn_token.is_set():
                     close_interrupted_tool_sequence(messages, stopped=True)
                     with agent._state_lock:
-                        agent._history = copy.deepcopy(messages)
+                        agent._history = _snapshot_history(messages)
                     _sync_session_messages(agent, messages)
                     reason = turn_token.reason or "Interrupted"
                     _emit(
@@ -1386,7 +1383,7 @@ def run_turn_loop(
                     if interrupted_now:
                         close_interrupted_tool_sequence(messages, stopped=True)
                     with agent._state_lock:
-                        agent._history = copy.deepcopy(messages)
+                        agent._history = _snapshot_history(messages)
                     _sync_session_messages(agent, messages)
                     if not interrupted_now:
                         _emit(
@@ -1608,7 +1605,7 @@ def run_turn_loop(
 
                 # Finalize turn
                 with agent._state_lock:
-                    agent._history = copy.deepcopy(messages)
+                    agent._history = _snapshot_history(messages)
 
                 try:
                     agent.context_engine.on_turn_complete(messages, usage=turn_usage)
@@ -1622,7 +1619,7 @@ def run_turn_loop(
                         turn_id=turn_id,
                         model=route_state["model"],
                         final_response=final_text,
-                        messages=copy.deepcopy(messages),
+                        messages=_snapshot_history(messages),
                         usage=dict(turn_usage),
                         api_calls=api_calls,
                         completed=True,
@@ -1667,7 +1664,7 @@ def run_turn_loop(
 
             # Budget exhausted even after grace turn
             with agent._state_lock:
-                agent._history = copy.deepcopy(messages)
+                agent._history = _snapshot_history(messages)
             exhausted_msg = accumulated_truncation_text or "Iteration budget exhausted before completion."
             _emit(
                 StreamEvent(

@@ -84,6 +84,8 @@ flowchart LR
 
 ## 开发与验证
 
+运行[离线性能基准](benchmarks/README.md)可分别测量同步与异步回合、长历史、流式回放、SQLite 会话浏览和包含模型等待的场景。
+
 修改 `rust/` 后先运行 `uv run --frozen maturin develop --release`，避免测试加载旧扩展。在仓库根目录执行以下检查。
 
 ```bash

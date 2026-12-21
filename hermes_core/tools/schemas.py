@@ -403,6 +403,11 @@ def _strip_top_level_combinators(
     return out
 
 
+def _json_scalar(value: Any) -> bool:
+    kind = type(value)
+    return kind is str or kind is bool or kind is int or kind is float or value is None
+
+
 def _sanitize_node(node: Any, path: str) -> Any:
     if isinstance(node, str):
         if node in _BARE_TYPE_NAMES:
@@ -461,7 +466,7 @@ def _sanitize_node(node: Any, path: str) -> Any:
         elif key in _SCHEMA_CHILD_KEYS:
             out[key] = _sanitize_node(value, f"{path}.{key}")
         else:
-            out[key] = copy.deepcopy(value)
+            out[key] = value if _json_scalar(value) else copy.deepcopy(value)
 
     if isinstance(props_in, dict):
         lifted = [
@@ -487,8 +492,45 @@ def _sanitize_node(node: Any, path: str) -> Any:
     return out
 
 
+def _can_sanitize_once(tool: dict[str, Any]) -> bool:
+    """Check that _sanitize_node alone can detach and normalize the parameters."""
+    if type(tool) is not dict or type(fn := tool.get("function")) is not dict:
+        return False
+    if type(params := fn.get("parameters")) is not dict:
+        return False
+    # Only the two wrappers will be shallow-copied. Preserve deepcopy semantics
+    # for extensions, shared containers, custom objects and non-JSON inputs.
+    for wrapper, child in ((tool, "function"), (fn, "parameters")):
+        for key, value in wrapper.items():
+            if type(key) is not str or (key != child and not _json_scalar(value)):
+                return False
+    stack = [params]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            return False
+        seen.add(id(node))
+        if type(node) is list:
+            if any(not _json_scalar(v) for v in node):
+                return False
+        elif type(node) is dict:
+            # Type arrays can synthesize anyOf during sanitization.
+            if "$ref" in node or "anyOf" in node or "oneOf" in node or type(node.get("type")) is list:
+                return False
+            for key, value in node.items():
+                if type(key) is not str:
+                    return False
+                if not _json_scalar(value):
+                    stack.append(value)
+        else:
+            return False
+    return True
+
+
 def _sanitize_single_tool(tool: dict[str, Any]) -> dict[str, Any]:
-    out = copy.deepcopy(tool)
+    simple = _can_sanitize_once(tool)
+    out = {**tool, "function": tool["function"].copy()} if simple else copy.deepcopy(tool)
     fn = out.get("function") if isinstance(out, dict) else None
     if not isinstance(fn, dict):
         return out
@@ -504,10 +546,11 @@ def _sanitize_single_tool(tool: dict[str, Any]) -> dict[str, Any]:
         top["properties"] = {}
     if not isinstance(top.get("required"), list):
         top["required"] = []
-    top = strip_nullable_unions(top, keep_nullable_hint=True)
-    top = collapse_const_unions(top)
+    if not simple:
+        top = strip_nullable_unions(top, keep_nullable_hint=True)
+        top = collapse_const_unions(top)
     top = _strip_top_level_combinators(top, path=name)
-    fn["parameters"] = _strip_ref_siblings(top)
+    fn["parameters"] = top if simple else _strip_ref_siblings(top)
     return out
 
 

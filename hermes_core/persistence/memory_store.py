@@ -30,6 +30,7 @@ from hermes_core.persistence.base import (
     SessionStore,
     SkillDocument,
     SkillSource,
+    _preview_prefix,
     extract_searchable_text,
     make_snippet,
     normalize_message_dict,
@@ -255,12 +256,27 @@ class InMemorySessionStore(SessionStore):
         tenant_id: str = "",
     ) -> list[SessionRecord]:
         with self._lock:
-            items = [s for (tid, _sid), s in self._sessions.items() if tid == tenant_id]
-            if parent_session_id is not None:
-                items = [s for s in items if s.parent_session_id == parent_session_id]
-            items.sort(key=lambda s: s.updated_at, reverse=True)
-            sliced = items[max(0, offset) : max(0, offset) + max(0, limit)]
-            return [copy.deepcopy(s) for s in sliced]
+            return [copy.deepcopy(s) for s in self._page(tenant_id, limit, offset, parent_session_id)]
+
+    def _page(
+        self, tenant_id: str, limit: int, offset: int = 0, parent_session_id: str | None = None,
+    ) -> list[SessionRecord]:
+        """Return live records for use under the store lock only."""
+        items = [s for (tid, _sid), s in self._sessions.items() if tid == tenant_id]
+        if parent_session_id is not None:
+            items = [s for s in items if s.parent_session_id == parent_session_id]
+        items.sort(key=lambda s: s.updated_at, reverse=True)
+        return items[max(0, offset) : max(0, offset) + max(0, limit)]
+
+    def _list_session_previews(self, limit: int, tenant_id: str) -> list[tuple[SessionRecord, int]]:
+        with self._lock:
+            results = []
+            for record in self._page(tenant_id, limit):
+                # Detach the preview and metadata without copying the unused tail.
+                messages = copy.deepcopy(_preview_prefix(record.messages))
+                preview = copy.deepcopy(record, {id(record.messages): messages})
+                results.append((preview, len(record.messages)))
+            return results
 
     def delete_session(self, session_id: str, *, tenant_id: str = "") -> bool:
         with self._lock:
